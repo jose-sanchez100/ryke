@@ -1807,3 +1807,25 @@ fn r8_the_first_copy_is_accepted_whatever_its_padding() {
     let held = w.hold(&nonzero);
     assert_eq!(w.client.responder_state(held.msgid()), Some(Held), "non-zero padding octets: still accepted");
 }
+
+/// The padding facts [`padding_facts`] reads from a message 1 (said at debug level 1 for the first copy, so that a live run
+/// shows what a real gateway sends before anyone decides to require it): how many octets there are after the payload
+/// chain and whether they are all zero. The gateway-side code pads with zero octets; a gateway that pads with other
+/// octets reads as not all zero, and a message with none reads as zero octets, all zero.
+#[test]
+fn the_padding_of_a_message_1_is_counted_and_told_zero_or_not() {
+    let facts = |w: &World, message: &[u8]| {
+        let msgid = msgid_of(message);
+        let iv0 = crypto1::phase2_iv(w.client.prf, &w.client.phase1_iv, msgid, w.client.enc_block);
+        let (_h, payloads, _next) = phase2::parse_encrypted(message, w.client.prf, &w.client.skeyid_a, &w.client.enc_key, w.client.enc_block, &iv0).expect("authenticates");
+        padding_facts(&w.client, message, &iv0, &payloads)
+    };
+    for (n, p) in [0usize, 1, 12, 15].into_iter().enumerate() {
+        let w = World::new(false);
+        let genuine = w.rekey_padded(p, 0xB900 + n as u64);
+        assert_eq!(facts(&w, &genuine), Some((p, true)), "padding {p}: the gateway-side code pads with zero octets");
+        if p > 0 {
+            assert_eq!(facts(&w, &repadded(&w.gw, &genuine, 0xA5)), Some((p, false)), "padding {p}: other octets");
+        }
+    }
+}

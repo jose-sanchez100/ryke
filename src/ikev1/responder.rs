@@ -1057,7 +1057,28 @@ fn read_message_1(st: &Phase1State, quick: &PeerQuick) -> Result<ReadMessage1, (
     if msgid::fingerprint(quick.msgid, &payloads) != quick.fingerprint {
         return Err((Silence::NotTheMessageRead, "its content is not the one the entry was read as"));
     }
+    if crate::debug::enabled(1) {
+        if let Some((padding, zero)) = padding_facts(st, &quick.datagram, &iv0, &payloads) {
+            ike_debug!(
+                "QUICK: gateway message 1 under msgid={:08x} carries {padding} octets of padding, {}",
+                quick.msgid,
+                if zero { "all zero" } else { "not all zero" }
+            );
+        }
+    }
     Ok(ReadMessage1 { payloads, last_block, commit_flag: header.flags & flags::COMMIT != 0 })
+}
+
+/// How many octets of padding the message 1 `datagram` carries after its payload chain, and whether they are all zero:
+/// RFC 2409 Appendix B pads "up to the nearest block size using bytes containing 0x00", a SHOULD no HASH checks (§5.5), and
+/// the first copy of a message 1 is accepted whatever it carries (section 7 of the design document). Only said at debug
+/// level 1 -- the count and one fact, never the octets --, so that a live run shows what a real gateway sends before anyone
+/// decides to require it. `None` when the datagram does not decrypt as the chain did.
+fn padding_facts(st: &Phase1State, datagram: &[u8], iv0: &[u8], payloads: &[Payload]) -> Option<(usize, bool)> {
+    let plaintext = crypto1::cbc_decrypt(st.enc_block, &st.enc_key, iv0, datagram.get(IsakmpHeader::LEN..)?).ok()?;
+    let padding = phase2::padding_len(datagram, payloads);
+    let tail = plaintext.get(plaintext.len().checked_sub(padding)?..)?;
+    Some((padding, tail.iter().all(|octet| *octet == 0)))
 }
 
 /// What steps 7 to 9 of [`answer_quick`] took from a message 1: the family's expectation, and the payloads the

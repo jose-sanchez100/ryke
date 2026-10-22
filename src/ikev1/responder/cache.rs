@@ -106,7 +106,8 @@ pub(crate) const QM2_VARIANTS: usize = 2;
 /// (RFC 2409 §5.5).
 pub(crate) const LAST_BLOCK_COVERED_MIN: usize = 4;
 
-/// How many unasked resends of message 2 the responder makes at most (POLICY, DESIGN 2).
+/// How many unasked resends of message 2 the responder makes at most (POLICY, DESIGN 2). With the round-trip floor of
+/// a second the plan holds one: the second would fall outside [`PEER_QM_PROOF_WAIT`] (see `AnsweredQuick`).
 pub(crate) const QM2_RESENDS: usize = 2;
 
 /// The most entries the cache holds (POLICY).

@@ -556,8 +556,9 @@ pub enum ReleaseError {
 /// time intervals (e.g., exponential backoff)". The first resend comes the round-trip estimate of this ISAKMP SA
 /// after message 2 left ([`Phase1State`]'s, the one its own exchanges keep), at least a second (the floor of
 /// that estimate), each next one twice as long after the one before, at most two in all and every one
-/// inside [`PEER_QM_PROOF_WAIT`] (POLICY) -- with the floor that is one resend, two only on a path whose estimate
-/// lets both fit. No resend goes once the exchange is no longer answered (proven, abandoned, cancelled, past its
+/// inside [`PEER_QM_PROOF_WAIT`] (POLICY) -- with the floor that is one resend: the second would come three times the
+/// first after message 2 left, at 3 s or later, outside the window, so the plan holds two only for a floor below a
+/// second (a test's). No resend goes once the exchange is no longer answered (proven, abandoned, cancelled, past its
 /// time), nor within 200 ms of a message 2 the readers sent for a copy of message 1. A resend is the encryption of
 /// message 2 handed out last, byte for byte: the one the release sent, or the one a reader answered the latest copy
 /// of message 1 with, under that copy's last cipher block (POLICY: the gateway reads a message 2 only under the last

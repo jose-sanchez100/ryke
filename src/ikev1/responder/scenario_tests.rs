@@ -1402,3 +1402,408 @@ fn a_passive_table_holds_no_responder_exchange() {
     assert!(matches!(answer_quick(&client, &mut entropy, &Tunnel::of(vec![plain()]).expect(at), &entry), QuickVerdict::Silent(Silence::Passive)));
     assert_eq!((entropy.fills, reads.load(Ordering::Relaxed), client.exchanges.ids_held()), (0, 0, 0));
 }
+
+// ---- B3: how the responder treats copies of a gateway's message 1 (brief of 2026-10-22, point 3) ----
+//
+// These reproductions review the second encryption of message 2 the responder may make for a copy of message 1 under
+// another last cipher block, against RFC 2409 §5.5/Appendix B. Each doc comment names which of three things it shows:
+// LOSS OF AVAILABILITY (a legitimate exchange fails, or a legitimate message gets no answer), UNAUTHENTICATED
+// ACCEPTANCE (bytes no HASH covers -- padding, the header's length -- change what the responder does), or CRYPTOGRAPHIC
+// EXPOSURE (anything a third party learns, or any key/nonce/SPI reuse). A test marked `#[ignore]` would show a defect
+// described in `stage-notes/B3-copies-report.md`; none is (no production code changes in this stage).
+
+/// `message` with its last cipher block replaced by `block`, the length unchanged (RFC 2409 Appendix B: the header
+/// length "MUST include the length of the pad", here unchanged, so the datagram still parses): the forged last block a
+/// third party on the path can put in place of the sender's.
+fn with_last_block(message: &[u8], block: &[u8]) -> Vec<u8> {
+    let mut forged = message.to_vec();
+    let n = forged.len();
+    forged[n - crypto1::AES_BLOCK..].copy_from_slice(block);
+    forged
+}
+
+/// The SPI of the first proposal of the first SA payload of a message-2 payload chain.
+fn sa_spi(payloads: &[Payload]) -> Vec<u8> {
+    let sa = payloads.iter().find(|p| p.payload_type == payload::SA).expect("an SA payload");
+    SaPayload::parse(&sa.data).expect("an SA that parses").proposals[0].spi.clone()
+}
+
+/// The nonce (Nr) of a message-2 payload chain.
+fn nonce(payloads: &[Payload]) -> Vec<u8> {
+    payloads.iter().find(|p| p.payload_type == payload::NONCE).expect("a NONCE payload").data.clone()
+}
+
+/// The HASH payload (HASH(2)) of a message-2 payload chain.
+fn hash(payloads: &[Payload]) -> Vec<u8> {
+    payloads.iter().find(|p| p.payload_type == payload::HASH).expect("a HASH payload").data.clone()
+}
+
+/// The ID payload bodies (IDci, IDcr) of a message-2 payload chain, in order.
+fn ids(payloads: &[Payload]) -> Vec<Vec<u8>> {
+    payloads.iter().filter(|p| p.payload_type == payload::ID).map(|p| p.data.clone()).collect()
+}
+
+/// Draws replacement last cipher blocks from a seeded generator until one makes `genuine` -- its last block replaced,
+/// the length unchanged -- authenticate as a copy of its message 1 (HASH(1) verifies and its fingerprint is
+/// unchanged), using the lowest-level checks the full reader runs ([`phase2::parse_encrypted`] and
+/// [`msgid::fingerprint`]). Returns the forged datagram and the number of tries. A last block put in place of the
+/// sender's leaves the plaintext blocks before it as they were and decrypts to random octets (CBC), so this succeeds
+/// when those octets match the `n` octets of the payload chain that block carries: once in 2^(8n) tries.
+fn forge_last_block(w: &World, genuine: &[u8], seed: u64, cap: u64) -> (Vec<u8>, u64) {
+    let (prf, skeyid_a, enc_key, block) = (w.client.prf, &w.client.skeyid_a, &w.client.enc_key, w.client.enc_block);
+    let msgid = msgid_of(genuine);
+    let iv0 = crypto1::phase2_iv(prf, &w.client.phase1_iv, msgid, block);
+    let genuine_print = {
+        let (_h, payloads, _n) = phase2::parse_encrypted(genuine, prf, skeyid_a, enc_key, block, &iv0).expect("the genuine message authenticates");
+        msgid::fingerprint(msgid, &payloads)
+    };
+    let mut entropy = SeedEntropy::new(seed);
+    for tries in 1..=cap {
+        let mut candidate_block = [0u8; crypto1::AES_BLOCK];
+        entropy.fill(&mut candidate_block);
+        let candidate = with_last_block(genuine, &candidate_block);
+        if let Ok((_h, payloads, _n)) = phase2::parse_encrypted(&candidate, prf, skeyid_a, enc_key, block, &iv0) {
+            if msgid::fingerprint(msgid, &payloads) == genuine_print {
+                return (candidate, tries);
+            }
+        }
+    }
+    panic!("no forgery found in {cap} tries");
+}
+
+/// R1 -- an identical duplicate of message 1 gets the message 2 held, byte for byte: the same SPI, nonce and HASH(2),
+/// nothing drawn from the entropy ([`NoDraws`] guards the serving turn), and the keys of the new SA were taken once
+/// from the [`HeldQuick`], never from the cache (the cache holds no key). Shows CRYPTOGRAPHIC EXPOSURE: NONE -- the same
+/// ciphertext, no reuse of a key, nonce or SPI, nothing a third party learns.
+#[test]
+fn r1_an_identical_duplicate_gets_the_held_message_2_and_derives_nothing() {
+    for floated in [false, true] {
+        let w = World::new(floated);
+        let (qm1, qi) = w.rekey(Primary, 0xB150);
+        let mut held = w.hold(&qm1);
+        let msgid = held.msgid();
+        let keys = held.take_keys().expect("the keys of the new SA, held once");
+        assert!(!held.keys_held(), "floated {floated}: the keys are taken once");
+        let qm2 = held.qm2().to_vec();
+        let (_answered, sent) = w.release(held);
+        assert_eq!(sent, qm2, "floated {floated}: message 2 exactly as held");
+        w.advance(ANSWER_SPACING);
+        let (report, again) = w.serve(&[&qm1]);
+        assert_eq!((report.answered_again, again.as_slice()), (1, [qm2.clone()].as_slice()), "floated {floated}: byte for byte");
+        // The same SPI, nonce and HASH(2) at the payload level, and the keys held are that SA's.
+        let iv = last_block(&qm1);
+        let (first, second) = (decrypted(&w.gw, &qm2, &iv), decrypted(&w.gw, &again[0], &iv));
+        assert_eq!((sa_spi(&first), nonce(&first), hash(&first)), (sa_spi(&second), nonce(&second), hash(&second)), "floated {floated}");
+        assert_eq!(keys.local_spi, u32::from_be_bytes(sa_spi(&first).try_into().unwrap()), "floated {floated}: the held keys are the message-2 SA's");
+        qi.complete_with_lifetime(&again[0]).expect("the gateway takes the duplicate's answer");
+        assert_eq!(w.client.responder_state(msgid), Some(Answered), "floated {floated}");
+    }
+}
+
+/// R2 -- a same-length copy under another last cipher block, its padding other octets, gets an encryption of message 2
+/// of its own only when its last block still carries at least [`LAST_BLOCK_COVERED_MIN`] octets of the payload chain:
+/// with 1 octet of padding (deep inside the bound) its content equals the first encryption's (SPI, nonce, HASH(2),
+/// IDs -- nothing derived, only the IV differs), and that copy's own initiator takes it, not the genuine one's; with 13,
+/// 14 or 15 octets of padding it is dropped as another message. Shows CRYPTOGRAPHIC EXPOSURE: a second ciphertext of
+/// the same plaintext under an IV the gateway chose (>= 4 chain octets: only the key holder), argued in the report.
+#[test]
+fn r2_a_copy_with_other_padding_within_the_bound_shares_the_content_under_another_iv() {
+    let w = World::new(false);
+    let genuine = w.rekey_padded(1, 0xB250);
+    let anew = repadded(&w.gw, &genuine, 0xA5);
+    assert_eq!(anew.len(), genuine.len());
+    assert_ne!(last_block(&anew), last_block(&genuine), "another last block");
+    let (_answered, first) = w.release(w.hold(&genuine));
+    w.advance(ANSWER_SPACING);
+    let [second] = <[Vec<u8>; 1]>::try_from(w.serve(&[&anew]).1).expect("answered under its own last block");
+    let (a, b) = (decrypted(&w.gw, &first, &last_block(&genuine)), decrypted(&w.gw, &second, &last_block(&anew)));
+    assert_eq!((sa_spi(&a), nonce(&a), hash(&a), ids(&a)), (sa_spi(&b), nonce(&b), hash(&b), ids(&b)), "the same content, another IV");
+    assert!(w.initiator(&genuine).complete_with_lifetime(&second).is_err(), "sealed under the copy's own last block");
+    w.initiator(&anew).complete_with_lifetime(&second).expect("the copy's own initiator takes it");
+
+    for p in [crypto1::AES_BLOCK - 3, crypto1::AES_BLOCK - 2, crypto1::AES_BLOCK - 1] {
+        let w = World::new(false);
+        let genuine = w.rekey_padded(p, 0xB260 + p as u64);
+        w.release(w.hold(&genuine));
+        w.advance(ANSWER_SPACING);
+        let anew = repadded(&w.gw, &genuine, 0xA5);
+        assert!(w.serve(&[&anew]).1.is_empty(), "padding {p}: no encryption of its own");
+        assert_eq!(w.read(&anew), Classified::Ignored(Ignored::Responder(ResponderDrop::OtherMessage)), "padding {p}");
+    }
+}
+
+/// R3 -- altered last blocks and header-length lies, against an exchange already answered: a block appended with the
+/// header length raised (a padding-only last block) is dropped as another message (the 4-octet bound: no covered
+/// octets); the last cipher block replaced by random octets fails HASH(1) and is no message; and every header-length
+/// lie is caught before any decryption -- [`IsakmpHeader::parse`] rejects a length that disagrees with the datagram, so
+/// the length the guard reads ([`phase2::padding_len`] takes the whole datagram) is always the length the decryption
+/// used. No copy under a new last block bypasses the 4-octet bound. Shows UNAUTHENTICATED ACCEPTANCE: NONE here (every
+/// altered copy is dropped); the report states why no length disagreement is reachable.
+#[test]
+fn r3_altered_last_blocks_and_header_length_lies_never_bypass_the_bound() {
+    let w = World::new(false);
+    let genuine = w.rekey_padded(crypto1::AES_BLOCK - LAST_BLOCK_COVERED_MIN, 0xB350);
+    let (_answered, _qm2) = w.release(w.hold(&genuine));
+    w.advance(ANSWER_SPACING);
+
+    // (a) a block appended, the header length raised to match: a whole block of padding, no covered octets -> dropped.
+    assert_eq!(w.read(&appended(&genuine, 0x5A)), Classified::Ignored(Ignored::Responder(ResponderDrop::OtherMessage)), "a block appended");
+
+    // (b) the last cipher block replaced by random octets, the length unchanged: HASH(1) fails -> not a message 1, nor
+    // a message 3 (no sent variant's IV decrypts it to a HASH(3)).
+    let replaced = with_last_block(&genuine, &[0x5A; crypto1::AES_BLOCK]);
+    assert_eq!(replaced.len(), genuine.len(), "the length unchanged");
+    assert_eq!(w.read(&replaced), Classified::Ignored(Ignored::Responder(ResponderDrop::NotMessage3)), "a random replaced last block");
+
+    // (c) header-length lies.
+    let with_length = |message: &[u8], length: u32| {
+        let mut lied = message.to_vec();
+        lied[24..28].copy_from_slice(&length.to_be_bytes());
+        lied
+    };
+    // smaller than the datagram, and larger than the datagram: the header's length disagrees with the buffer.
+    let shorter = with_length(&genuine, genuine.len() as u32 - crypto1::AES_BLOCK as u32);
+    let longer = with_length(&genuine, genuine.len() as u32 + crypto1::AES_BLOCK as u32);
+    assert_eq!(w.read(&shorter), Classified::Ignored(Ignored::NotIsakmp), "a length smaller than the datagram");
+    assert_eq!(w.read(&longer), Classified::Ignored(Ignored::NotIsakmp), "a length larger than the datagram");
+    // a block appended but the header length NOT raised (it now lies smaller than the buffer): rejected the same way.
+    let appended_unmatched = with_length(&appended(&genuine, 0x5A), genuine.len() as u32);
+    assert_eq!(w.read(&appended_unmatched), Classified::Ignored(Ignored::NotIsakmp), "an appended block the header length does not cover");
+    // a body not a multiple of the cipher block (one octet dropped, the header length corrected to the buffer so it
+    // parses): the decryption refuses it -> no message.
+    let mut ragged = genuine.clone();
+    ragged.pop();
+    let ragged = with_length(&ragged, ragged.len() as u32);
+    assert_eq!(w.read(&ragged), Classified::Ignored(Ignored::Responder(ResponderDrop::NotMessage3)), "a body not block-aligned");
+}
+
+/// R4 -- the cost of forging a last block the responder authenticates, grounding the 2^(8n) claim of the guard with
+/// numbers: for a gateway message 1 whose last block carries n = 1 and n = 2 octets of the payload chain (padding 15
+/// and 14), a seeded search finds a replaced last block that authenticates in about 2^8 and 2^16 tries. The found
+/// forgery is confirmed through the full reader ([`World::read`]): it authenticates, yet -- carrying fewer than
+/// [`LAST_BLOCK_COVERED_MIN`] chain octets -- it is dropped as another message, so it gets no encryption of its own.
+/// Shows UNAUTHENTICATED ACCEPTANCE: the responder accepts a last block whose padding no HASH covers; what that buys an
+/// injector is the first-copy race (R5), not a second variant here. For n = 3 and n = 4 the work is 2^24 and 2^32 (not
+/// searched).
+#[test]
+fn r4_forging_an_authenticating_last_block_costs_two_to_the_eight_n() {
+    for (n, seed, cap) in [(1usize, 0xB450u64, 1u64 << 16), (2, 0xB451, 1 << 22)] {
+        let w = World::new(false);
+        let genuine = w.rekey_padded(crypto1::AES_BLOCK - n, 0xB460 + n as u64);
+        let (_answered, _qm2) = w.release(w.hold(&genuine));
+        w.advance(ANSWER_SPACING);
+        let (forged, tries) = forge_last_block(&w, &genuine, seed, cap);
+        assert_ne!(last_block(&forged), last_block(&genuine), "a different last block");
+        assert_eq!(forged.len(), genuine.len(), "the same length");
+        // The report cites this count; it is deterministic for the seed.
+        eprintln!("R4 n={n}: a forged last block that authenticates found in {tries} tries (about 2^{})", 8 * n);
+        let expected = 1u64 << (8 * n);
+        assert!(tries >= expected / 16 && tries <= expected * 16, "n={n}: {tries} tries, about 2^{}", 8 * n);
+        // Confirmed through the full reader: it authenticates (reaches the copy path) but the 4-octet bound drops it.
+        assert_eq!(w.read(&forged), Classified::Ignored(Ignored::Responder(ResponderDrop::OtherMessage)), "n={n}: dropped by the bound");
+    }
+}
+
+/// R5(a) -- an altered copy that arrives BEFORE the legitimate one, within the bound: the genuine message 1 is lost, a
+/// forged copy (the genuine plus an appended block) is the FIRST copy read, which has no padding bound ([`read_message_1`]).
+/// It is accepted and held, its message 2 sealed under the forged last block; the genuine initiator cannot take that
+/// message 2, the forged copy's can. When the genuine message 1 arrives (its retransmission) with padding within the
+/// bound (<= a block less 4) it gets an encryption of its own and completes, its message 3 recorded. Shows LOSS OF
+/// AVAILABILITY: NONE in this case -- the exchange recovers; the limit case is the next test.
+#[test]
+fn r5a_a_forged_first_copy_is_held_and_the_genuine_recovers_within_the_bound() {
+    let w = World::new(false);
+    let genuine = w.rekey_padded(crypto1::AES_BLOCK - LAST_BLOCK_COVERED_MIN, 0xB700);
+    let forged = appended(&genuine, 0xA5);
+    let held = w.hold(&forged);
+    let msgid = held.msgid();
+    let (_answered, qm2) = w.release(held);
+    assert!(w.initiator(&genuine).complete_with_lifetime(&qm2).is_err(), "sealed under the forged last block");
+    w.initiator(&forged).complete_with_lifetime(&qm2).expect("the forged copy's own initiator takes it");
+    assert_eq!(w.client.responder_state(msgid), Some(Answered));
+    assert_eq!(w.client.take_responder_events(Primary), Some(no_events(msgid)), "nothing proves it yet");
+    w.advance(ANSWER_SPACING);
+    let [second] = <[Vec<u8>; 1]>::try_from(w.serve(&[&genuine]).1).expect("the genuine recovers within the bound");
+    let (qm3, ..) = w.initiator(&genuine).complete_with_lifetime(&second).expect("the genuine initiator completes");
+    assert_eq!(w.read(&qm3), Classified::Message3 { msgid, read: Message3::First }, "its message 3 recorded");
+}
+
+/// R5(a), the limit -- the same forged first copy, but the genuine message 1's padding is 13 octets (below the
+/// 4-octet bound): when it arrives it gets no encryption of its own and is dropped as another message, so the
+/// exchange cannot complete. Shows LOSS OF AVAILABILITY of one Quick Mode, for an injector that saw the genuine
+/// message 1 and has the capability (already assumed) to drop or delay it. A limit of the second encryption, not a
+/// promise.
+#[test]
+fn r5a_the_recovery_of_the_genuine_after_a_forged_first_copy_is_a_limit_not_a_promise() {
+    let w = World::new(false);
+    let genuine = w.rekey_padded(crypto1::AES_BLOCK - LAST_BLOCK_COVERED_MIN + 1, 0xB710);
+    let forged = appended(&genuine, 0xA5);
+    let held = w.hold(&forged);
+    let msgid = held.msgid();
+    let (_answered, qm2) = w.release(held);
+    assert!(w.initiator(&genuine).complete_with_lifetime(&qm2).is_err(), "the genuine cannot take the forged copy's message 2");
+    w.advance(ANSWER_SPACING);
+    assert!(w.serve(&[&genuine]).1.is_empty(), "the genuine message 1 gets no encryption of its own");
+    assert_eq!(w.read(&genuine), Classified::Ignored(Ignored::Responder(ResponderDrop::OtherMessage)), "dropped by the bound");
+    assert_eq!(w.client.responder_state(msgid), Some(Answered), "answered, waiting for a proof that cannot come");
+    assert_eq!(w.client.take_responder_events(Primary), Some(no_events(msgid)), "no proof: the exchange ends unproven (at the proof wait / answered bound)");
+}
+
+/// R5(b) -- the forged first copy made by a replaced last block (R4's search, n = 1): accepted and held exactly as
+/// R5(a) (the first copy has no padding bound), its message 2 under the forged block, which the genuine initiator
+/// cannot take. The genuine message 1, whose padding is 15 for the forgery to be an n = 1 one, is below the bound and
+/// cannot recover: LOSS OF AVAILABILITY of one Quick Mode, with the cost of the forgery stated (about 2^8).
+#[test]
+fn r5b_a_forged_first_copy_from_a_replaced_last_block_holds_the_exchange() {
+    let w = World::new(false);
+    let genuine = w.rekey_padded(crypto1::AES_BLOCK - 1, 0xB720);
+    let msgid = msgid_of(&genuine);
+    // The search needs an exchange to read the forgery back against; build it on a throwaway world of the same keys
+    // would differ, so forge against this world directly before anything is held (the search only reads, never holds).
+    let (forged, tries) = forge_last_block(&w, &genuine, 0xF100, 1 << 16);
+    eprintln!("R5(b): the n=1 forgery found in {tries} tries");
+    assert!(tries <= 1 << 14, "an n=1 forgery is about 2^8 tries, found in {tries}");
+    let held = w.hold(&forged);
+    assert_eq!(held.msgid(), msgid);
+    let (_answered, qm2) = w.release(held);
+    assert!(w.initiator(&genuine).complete_with_lifetime(&qm2).is_err(), "sealed under the forged last block");
+    w.initiator(&forged).complete_with_lifetime(&qm2).expect("the forged copy's own initiator takes it");
+    w.advance(ANSWER_SPACING);
+    assert!(w.serve(&[&genuine]).1.is_empty(), "the genuine message 1 (padding 15) cannot recover");
+    assert_eq!(w.read(&genuine), Classified::Ignored(Ignored::Responder(ResponderDrop::OtherMessage)));
+    assert_eq!(w.client.take_responder_events(Primary), Some(no_events(msgid)), "no proof");
+}
+
+/// R5(c) -- a forged copy that arrives AFTER the exchange was answered by the genuine message 1: dropped as another
+/// message, moving nothing -- the resend still sends the genuine encryption, the 200 ms spacing is untouched, and only
+/// `other_messages` is counted. Shows LOSS OF AVAILABILITY: NONE -- the genuine exchange is unaffected.
+#[test]
+fn r5c_a_forged_copy_after_the_genuine_was_answered_moves_nothing() {
+    let ms = Duration::from_millis;
+    let mut w = World::new(false);
+    w.client.rtt = RoundTrips::with_floor(ms(500));
+    let genuine = w.rekey_padded(crypto1::AES_BLOCK - LAST_BLOCK_COVERED_MIN, 0xB730);
+    let (mut answered, released) = w.release(w.hold(&genuine));
+    w.advance(ANSWER_SPACING);
+    let before = w.client.exchanges.responder_counters();
+    assert_eq!(w.read(&appended(&genuine, 0xA5)), Classified::Ignored(Ignored::Responder(ResponderDrop::OtherMessage)), "the forged copy dropped");
+    let after = w.client.exchanges.responder_counters();
+    assert_eq!(
+        (after.other_messages - before.other_messages, after.answered_again - before.answered_again, after.copies_unanswered - before.copies_unanswered),
+        (1, 0, 0),
+        "only other_messages moves"
+    );
+    // A byte-identical genuine retransmission is still answered with the release's message 2 (the spacing not disturbed).
+    w.advance(ms(300));
+    let wire = Wire::default();
+    assert!(answered.resend_due(w.clock.now(), &wire, gateway()).unwrap(), "the resend at 500 ms");
+    assert_eq!(wire.messages(false), [released.as_slice()], "the genuine encryption, the forged copy moved nothing");
+    w.advance(ANSWER_SPACING);
+    assert_eq!(w.serve(&[&genuine]).1, [released.as_slice()], "a genuine copy still answered with the same message 2");
+}
+
+/// R6 -- exhaustion of the variants: two distinct valid last blocks fill the two [`QM2_VARIANTS`]; a third distinct
+/// valid last block gets no room (`CopyNoRoom`). Byte-identical retransmissions of EITHER known copy are still answered
+/// at once (after 200 ms) with that copy's own encryption; a message 3 under either context is recorded; the unasked
+/// resend sends the variant handed out last; and an injected altered copy (an R3 shape) between moves nothing. Shows
+/// LOSS OF AVAILABILITY: the report states that a gateway which re-pads every copy anew gets nothing for the copies past
+/// the second (a byte-identical copy is always answered).
+#[test]
+fn r6_two_variants_fill_the_room_and_both_known_copies_are_served() {
+    let ms = Duration::from_millis;
+    let mut w = World::new(false);
+    w.client.rtt = RoundTrips::with_floor(ms(500));
+    let genuine = w.rekey_padded(crypto1::AES_BLOCK - LAST_BLOCK_COVERED_MIN, 0xB600);
+    let copy_b = repadded(&w.gw, &genuine, 0xA5);
+    let copy_c = repadded(&w.gw, &genuine, 0x5A);
+    assert!(
+        last_block(&copy_b) != last_block(&genuine) && last_block(&copy_c) != last_block(&genuine) && last_block(&copy_b) != last_block(&copy_c),
+        "three distinct last blocks"
+    );
+    let (mut answered, v0) = w.release(w.hold(&genuine));
+    let msgid = answered.msgid();
+    w.advance(ANSWER_SPACING);
+    let [v1] = <[Vec<u8>; 1]>::try_from(w.serve(&[&copy_b]).1).expect("a second variant");
+    assert_ne!(v1, v0);
+    w.advance(ANSWER_SPACING);
+    assert_eq!(w.read(&copy_c), Classified::Ignored(Ignored::Responder(ResponderDrop::CopyNoRoom)), "a third last block fills no room");
+    w.advance(ANSWER_SPACING);
+    assert_eq!(w.serve(&[&genuine]).1, [v0.as_slice()], "the first variant, byte for byte");
+    w.advance(ANSWER_SPACING);
+    assert_eq!(w.serve(&[&copy_b]).1, [v1.as_slice()], "the second variant, byte for byte");
+    let (qm3_0, ..) = w.initiator(&genuine).complete_with_lifetime(&v0).unwrap();
+    let (qm3_1, ..) = w.initiator(&copy_b).complete_with_lifetime(&v1).unwrap();
+    assert_eq!(w.read(&qm3_0), Classified::Message3 { msgid, read: Message3::First }, "message 3 under the first context");
+    assert_eq!(w.read(&qm3_1), Classified::Message3 { msgid, read: Message3::Again }, "and under the second");
+    w.advance(ANSWER_SPACING);
+    assert_eq!(w.read(&appended(&genuine, 0x3C)), Classified::Ignored(Ignored::Responder(ResponderDrop::OtherMessage)), "an injected altered copy");
+    w.advance(ANSWER_SPACING);
+    let wire = Wire::default();
+    assert!(answered.resend_due(w.clock.now(), &wire, gateway()).unwrap(), "the resend is due");
+    assert_eq!(wire.messages(false), [v1.as_slice()], "the resend sends the variant handed out last; the injected copy moved nothing");
+}
+
+/// R7 -- the validation context of message 3 for each variant ACTUALLY SENT: a copy under a new valid last block that
+/// arrives within 200 ms of the last answer (TooSoon) creates NO variant, so a message 3 under the IV that variant
+/// WOULD have produced is not recorded; the same copy 200 ms later does create the variant, and then that message 3 IS
+/// recorded. A message 3 under a sent variant's IV with a wrong HASH(3) is rejected and counted. Shows UNAUTHENTICATED
+/// ACCEPTANCE: NONE -- a message 3 is recorded only under the last cipher block of a variant actually sent, and only
+/// when its HASH(3) verifies.
+#[test]
+fn r7_a_message_3_is_recorded_only_under_a_variant_actually_sent() {
+    let w = World::new(false);
+    let genuine = w.rekey_padded(crypto1::AES_BLOCK - LAST_BLOCK_COVERED_MIN, 0xB750);
+    let held = w.hold(&genuine);
+    let msgid = held.msgid();
+    let (plaintext, ni, nr) = (held.qm2_plaintext().to_vec(), held.ni().to_vec(), held.nr().to_vec());
+    let (_answered, _v0) = w.release(held);
+    let copy = repadded(&w.gw, &genuine, 0xA5);
+    // The IV the copy's variant would produce: a deterministic seal of the retained plaintext under the copy's last block.
+    let would_be_iv = {
+        let padded = crypto1::pad_to_block(&plaintext, w.client.enc_block);
+        let ct = crypto1::cbc_encrypt(w.client.enc_block, &w.client.enc_key, &last_block(&copy), &padded).unwrap();
+        crypto1::next_iv(&ct, w.client.enc_block)
+    };
+    let hash3 = quick::hash3(w.gw.prf, &w.gw.skeyid_a, msgid, &ni, &nr);
+    let msg3 = message_3(&w.gw, msgid, hash3.clone(), &would_be_iv, 0);
+    // Within 200 ms of the release: the copy is TooSoon and creates no variant.
+    assert_eq!(w.read(&copy), Classified::Ignored(Ignored::Responder(ResponderDrop::CopyTooSoon)), "too soon: no variant made");
+    let before = w.client.exchanges.responder_counters();
+    assert_eq!(w.read(&msg3), Classified::Ignored(Ignored::Responder(ResponderDrop::NotMessage3)), "its message 3 is not recorded: no sent variant has that IV");
+    assert_eq!(w.client.exchanges.responder_counters().qm3_invalid - before.qm3_invalid, 1);
+    assert!(w.client.take_responder_events(Primary).map_or(true, |e| !e.qm3_seen), "no qm3 fact");
+    // 200 ms later the copy creates the variant and is answered; then the same message 3 is recorded.
+    w.advance(ANSWER_SPACING);
+    let [v1] = <[Vec<u8>; 1]>::try_from(w.serve(&[&copy]).1).expect("the copy answered now");
+    assert_eq!(last_block(&v1), would_be_iv, "the variant's qm2 last block is the IV we computed");
+    assert_eq!(w.read(&msg3), Classified::Message3 { msgid, read: Message3::First }, "now recorded");
+    assert!(w.client.take_responder_events(Primary).unwrap().qm3_seen);
+    // A message 3 under a sent variant's IV with a wrong HASH(3): rejected and counted.
+    let wrong = message_3(&w.gw, msgid, vec![0x42; hash3.len()], &would_be_iv, 0);
+    let before = w.client.exchanges.responder_counters();
+    assert_eq!(w.read(&wrong), Classified::Ignored(Ignored::Responder(ResponderDrop::NotMessage3)), "a wrong HASH(3) rejected");
+    assert_eq!(w.client.exchanges.responder_counters().qm3_invalid - before.qm3_invalid, 1);
+}
+
+/// R8 -- the first copy's padding facts as a table (documentation by test, not new behaviour): for a genuine message 1
+/// with padding 0, 1, 12, 13 and 15, and with the padding made of non-zero octets (RFC 2409 Appendix B says the pad
+/// SHOULD be zero bytes), the FIRST copy read is accepted and held in every case -- [`read_message_1`] never looks at
+/// the padding. Shows UNAUTHENTICATED ACCEPTANCE: the first copy's padding (bytes no HASH covers) is not checked at all;
+/// what that buys an injector is R5. Pinned here so a later decision to make the first copy strict is a deliberate
+/// change of a named test.
+#[test]
+fn r8_the_first_copy_is_accepted_whatever_its_padding() {
+    for (n, p) in [0usize, 1, 12, 13, 15].into_iter().enumerate() {
+        let w = World::new(false);
+        let genuine = w.rekey_padded(p, 0xB800 + n as u64);
+        assert_eq!(padding_of(&w.gw, &genuine), p, "padding {p}");
+        let held = w.hold(&genuine);
+        assert_eq!(w.client.responder_state(held.msgid()), Some(Held), "padding {p}: the first copy is accepted and held");
+    }
+    // The padding made of non-zero octets (RFC 2409 Appendix B: it SHOULD be zero): still accepted as the first copy.
+    let w = World::new(false);
+    let genuine = w.rekey_padded(crypto1::AES_BLOCK - LAST_BLOCK_COVERED_MIN, 0xB8F0);
+    let nonzero = repadded(&w.gw, &genuine, 0xA5);
+    let held = w.hold(&nonzero);
+    assert_eq!(w.client.responder_state(held.msgid()), Some(Held), "non-zero padding octets: still accepted");
+}

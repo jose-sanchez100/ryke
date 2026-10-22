@@ -1771,7 +1771,7 @@ fn r7_a_message_3_is_recorded_only_under_a_variant_actually_sent() {
     let before = w.client.exchanges.responder_counters();
     assert_eq!(w.read(&msg3), Classified::Ignored(Ignored::Responder(ResponderDrop::NotMessage3)), "its message 3 is not recorded: no sent variant has that IV");
     assert_eq!(w.client.exchanges.responder_counters().qm3_invalid - before.qm3_invalid, 1);
-    assert!(w.client.take_responder_events(Primary).map_or(true, |e| !e.qm3_seen), "no qm3 fact");
+    assert!(w.client.take_responder_events(Primary).is_none_or(|e| !e.qm3_seen), "no qm3 fact");
     // 200 ms later the copy creates the variant and is answered; then the same message 3 is recorded.
     w.advance(ANSWER_SPACING);
     let [v1] = <[Vec<u8>; 1]>::try_from(w.serve(&[&copy]).1).expect("the copy answered now");

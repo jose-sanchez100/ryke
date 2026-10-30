@@ -705,14 +705,17 @@ impl ResponderCache {
     }
 
     /// Ends what has come to its time at `now`: a held exchange past its hold is parked, an answered one past
-    /// [`ANSWERED_FOR`] abandoned ([`EndReason::Deadline`]), a proven one past [`RESP_RETAIN`] forgotten. Returns the
-    /// families whose exchange in progress ended, and when (the time it came to, not `now`).
-    pub(crate) fn sweep(&mut self, now: Instant) -> Vec<(ChildFamily, Instant)> {
+    /// [`ANSWERED_FOR`] abandoned ([`EndReason::Deadline`]), a proven one past [`RESP_RETAIN`] forgotten -- but when the
+    /// ISAKMP SA is over (`isakmp_over`: the gateway's authenticated Delete of it processed), one held or answered is
+    /// cancelled as that end ends it ([`EndReason::TornDown`]), not by its bound. Returns the families whose exchange in
+    /// progress ended, and when (the time it came to, not `now`).
+    pub(crate) fn sweep(&mut self, now: Instant, isakmp_over: bool) -> Vec<(ChildFamily, Instant)> {
         let mut concluded = Vec::new();
         let due: Vec<(ResponderId, ChildFamily, ResponderState, Instant)> =
             self.entries.iter().filter(|entry| entry.until <= now).map(|entry| (entry.id(), entry.family, entry.state, entry.until)).collect();
         for (id, family, state, until) in due {
             let end = match state {
+                ResponderState::Held | ResponderState::Answered if isakmp_over => ResponderState::Cancelled(EndReason::TornDown),
                 ResponderState::Held => ResponderState::Parked,
                 ResponderState::Answered => ResponderState::Abandoned(EndReason::Deadline),
                 other => other,
@@ -946,22 +949,28 @@ mod tests {
 
     /// Held, an exchange has its hold bound; answered, its wait; proven, its retention: at each the sweep ends it --
     /// parked, abandoned for the deadline, forgotten -- and tells the family of an exchange that was in progress, at the
-    /// instant it came to, not the instant of the sweep. A nanosecond before, nothing ends.
+    /// instant it came to, not the instant of the sweep. A nanosecond before, nothing ends. Once the ISAKMP SA is over, one
+    /// held or answered ends at the same instant as the ISAKMP SA's end ends it, cancelled (`TornDown`); a proven one is
+    /// forgotten as before.
     #[test]
     fn the_sweep_ends_each_state_at_its_own_time() {
         let t0 = Instant::now() + T0_OFFSET;
         let late = Duration::from_secs(30);
-        type Case = (&'static str, Option<ResponderState>, Duration, ResponderState, bool);
-        let cases: [Case; 3] = [
-            ("held", Some(ResponderState::Held), PEER_QM_HOLD_MAX, ResponderState::Parked, true),
-            ("answered", Some(ResponderState::Answered), ANSWERED_FOR, ResponderState::Abandoned(EndReason::Deadline), true),
-            ("proven", Some(ResponderState::Proven(Proof::Qm3)), RESP_RETAIN, ResponderState::Proven(Proof::Qm3), false),
+        let torn_down = ResponderState::Cancelled(EndReason::TornDown);
+        type Case = (&'static str, Option<ResponderState>, bool, Duration, ResponderState, bool);
+        let cases: [Case; 6] = [
+            ("held", Some(ResponderState::Held), false, PEER_QM_HOLD_MAX, ResponderState::Parked, true),
+            ("answered", Some(ResponderState::Answered), false, ANSWERED_FOR, ResponderState::Abandoned(EndReason::Deadline), true),
+            ("proven", Some(ResponderState::Proven(Proof::Qm3)), false, RESP_RETAIN, ResponderState::Proven(Proof::Qm3), false),
+            ("held, the ISAKMP SA over", Some(ResponderState::Held), true, PEER_QM_HOLD_MAX, torn_down, true),
+            ("answered, the ISAKMP SA over", Some(ResponderState::Answered), true, ANSWERED_FOR, torn_down, true),
+            ("proven, the ISAKMP SA over", Some(ResponderState::Proven(Proof::Qm3)), true, RESP_RETAIN, ResponderState::Proven(Proof::Qm3), false),
         ];
-        for (what, state, bound, end, in_progress) in cases {
+        for (what, state, isakmp_over, bound, end, in_progress) in cases {
             let (mut cache, _) = reach(state, t0);
-            assert!(cache.sweep(t0 + bound - Duration::from_nanos(1)).is_empty(), "{what}");
+            assert!(cache.sweep(t0 + bound - Duration::from_nanos(1), isakmp_over).is_empty(), "{what}");
             assert!(cache.get(7).is_some(), "{what}: still there a nanosecond before");
-            let concluded = cache.sweep(t0 + bound + late);
+            let concluded = cache.sweep(t0 + bound + late, isakmp_over);
             assert_eq!(concluded, if in_progress { vec![(ChildFamily::Primary, t0 + bound)] } else { vec![] }, "{what}");
             assert!(cache.get(7).is_none(), "{what}: gone");
             assert_eq!(cache.state(7), Some(end), "{what}: its end remembered");

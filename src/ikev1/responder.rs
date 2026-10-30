@@ -64,7 +64,10 @@ pub(super) mod cache;
 #[cfg(test)]
 mod scenario_tests;
 
-use cache::{DeferReason, HoldRefused, Retained, ResponderEntry, ResponderId, ResponderState, Variant, LAST_BLOCK_COVERED_MIN, PARKED_FOR, PEER_QM_PROOF_WAIT, QM2_RESENDS, QM2_VARIANTS};
+use cache::{
+    DeferReason, EndReason, HoldRefused, Outcome, Retained, ResponderEntry, ResponderId, ResponderState, Variant, LAST_BLOCK_COVERED_MIN, PARKED_FOR, PEER_QM_PROOF_WAIT, QM2_RESENDS,
+    QM2_VARIANTS,
+};
 
 /// RFC 2407 §4.6.2.1: ID_IPV4_ADDR_RANGE, a selector this side never accepts.
 const ID_IPV4_ADDR_RANGE: u8 = 7;
@@ -186,6 +189,10 @@ pub struct QuickExpectations<'a> {
 pub enum Silence {
     /// The exchange table is passive: no gateway Quick Mode is ever answered, and nothing was looked at.
     Passive,
+    /// The gateway deleted the ISAKMP SA -- its authenticated Delete of it was processed
+    /// ([`Phase1State::isakmp_over`]) --: nothing goes under it any more, an answer or a refusal no more than anything
+    /// else (RFC 2408 §5.15). Nothing was looked at.
+    IsakmpOver,
     /// The entry holds no authenticated Quick Mode message 1 of this ISAKMP SA under its Message ID: no ISAKMP
     /// header, other cookies or exchange type, Message ID 0 or another than the entry's, no ENCRYPTION flag, or a
     /// HASH(1) that does not verify (RFC 2409 §5.5). Nothing changed.
@@ -502,9 +509,18 @@ impl HeldQuick {
     /// or -- parked and answered anew since -- it is an earlier answer than the one held now, which it never touches).
     /// A message 2 that could not be sent left nothing: the exchange is parked (D9: its message 1 may be answered
     /// anew) and [`ReleaseError::NotSent`] says why -- unless a reader sent message 2 for a copy of message 1
-    /// meanwhile, which leaves the exchange answered, and released.
+    /// meanwhile, which leaves the exchange answered, and released. Once the gateway deleted the ISAKMP SA
+    /// ([`Phase1State::isakmp_over`]) nothing is sent, whatever the responder holds: the exchange, if held, is cancelled as
+    /// that end ends it ([`EndReason::TornDown`]) and [`ReleaseError::IsakmpOver`] says so.
     pub fn release(self, sock: &dyn IkeSocket, st: &Phase1State, peer: SocketAddr, now: Instant) -> Result<AnsweredQuick, ReleaseError> {
         let (id, msgid) = (self.id, self.msgid);
+        if st.exchanges.isakmp_over() {
+            if let Err(illegal) = st.exchanges.conclude(id, Outcome::Cancelled(EndReason::TornDown)) {
+                ike_debug!("QUICK: gateway Quick Mode msgid={msgid:08x}: {illegal} (it ended already)");
+            }
+            ike_debug!("QUICK: message 2 of gateway Quick Mode msgid={msgid:08x} not sent: the gateway deleted the ISAKMP SA -- cancelled");
+            return Err(ReleaseError::IsakmpOver);
+        }
         if let Err(illegal) = st.exchanges.begin_release(id) {
             ike_debug!("QUICK: gateway Quick Mode msgid={msgid:08x} not released: the responder holds this answer as {:?}", illegal.from);
             return Err(ReleaseError::NotHeld(illegal.from));
@@ -547,6 +563,9 @@ pub enum ReleaseError {
     NotHeld(Option<ResponderState>),
     /// Sending message 2 failed: nothing left, and the exchange is parked.
     NotSent(std::io::ErrorKind),
+    /// The gateway deleted the ISAKMP SA (its authenticated Delete of it was processed, [`Phase1State::isakmp_over`]):
+    /// nothing was sent, nothing goes under it (RFC 2408 §5.15), and the exchange is cancelled ([`EndReason::TornDown`]).
+    IsakmpOver,
 }
 
 /// A gateway Quick Mode whose message 2 this side sent ([`HeldQuick::release`]), and this side's own resends of it:
@@ -609,9 +628,11 @@ impl AnsweredQuick {
     }
 
     /// When the next resend of message 2 is due -- it may be `now` or past -- or `None` when no resend is left: all
-    /// went, `now` is past [`PEER_QM_PROOF_WAIT`] after message 2, or the exchange is no longer answered.
+    /// went, `now` is past [`PEER_QM_PROOF_WAIT`] after message 2, the exchange is no longer answered, or the gateway
+    /// deleted the ISAKMP SA ([`Phase1State::isakmp_over`]: nothing goes under it).
     pub fn next_resend(&self, now: Instant) -> Option<Instant> {
-        if self.sent_at.checked_add(PEER_QM_PROOF_WAIT).is_some_and(|end| now >= end) || self.table.responder_state_of(self.id) != Some(ResponderState::Answered) {
+        let over = self.table.isakmp_over();
+        if over || self.sent_at.checked_add(PEER_QM_PROOF_WAIT).is_some_and(|end| now >= end) || self.table.responder_state_of(self.id) != Some(ResponderState::Answered) {
             return None;
         }
         self.resends.get(self.done).and_then(|after| self.sent_at.checked_add(*after))
@@ -820,7 +841,8 @@ pub(super) fn read_refused_copy(st: &Phase1State, header: &IsakmpHeader, message
 /// no answer any more: a copy of its message 1 the ledger takes up again is answered anew (D9).
 ///
 /// In this order, the first that fails deciding:
-/// 1. A passive table: [`Silence::Passive`], nothing looked at.
+/// 1. A passive table: [`Silence::Passive`], nothing looked at; an ISAKMP SA the gateway deleted
+///    ([`Phase1State::isakmp_over`]): [`Silence::IsakmpOver`], nothing looked at either.
 /// 2. The message is read again: the ISAKMP SA's cookies, Quick Mode, the entry's Message ID (not 0), the
 ///    ENCRYPTION flag, decrypted with the IV of its Message ID and checked by HASH(1) (RFC 2409 §5.5, Appendix B),
 ///    its fingerprint the entry's. The readers did it before the entry was kept; it is done again so that an
@@ -896,6 +918,10 @@ pub fn answer_quick(st: &Phase1State, entropy: &mut impl Entropy, expected: &Qui
         return QuickVerdict::Silent(Silence::Passive);
     }
     let msgid = quick.msgid;
+    if st.exchanges.isakmp_over() {
+        ike_debug!("QUICK: gateway message 1 under msgid={msgid:08x} not answered: the gateway deleted the ISAKMP SA");
+        return QuickVerdict::Silent(Silence::IsakmpOver);
+    }
     let read = match read_message_1(st, quick) {
         Ok(read) => read,
         Err((silence, why)) => {

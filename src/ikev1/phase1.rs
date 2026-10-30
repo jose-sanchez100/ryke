@@ -896,7 +896,8 @@ impl Phase1State {
     /// [`crate::ikev1::answer_quick`] deferred whose family nothing of the gateway's keeps now (one per family, at
     /// most [`crate::ikev1::DEFER_MAX`] after it was read: [`crate::ikev1::Silence::Deferred`]), oldest read first;
     /// nothing of them has been answered or validated beyond their HASH(1). Empty while the exchange table is passive
-    /// ([`Self::enable_gateway_quick_mode`]).
+    /// ([`Self::enable_gateway_quick_mode`]), and once the ISAKMP SA is over ([`Self::isakmp_over`]): what was kept is
+    /// dropped then, never to be answered.
     pub fn take_peer_quick_modes(&self) -> Vec<PeerQuick> {
         self.exchanges.take_inbox()
     }
@@ -918,16 +919,19 @@ impl Phase1State {
     /// Ends the gateway Quick Mode answer `id` ([`crate::ikev1::HeldQuick::id`], [`PendingResponder::id`]) as the caller
     /// decided ([`Outcome`]): proven -- its message 2 kept to answer copies of message 1 for
     /// [`crate::ikev1::RESP_RETAIN`] --, abandoned or cancelled -- its message 2 dropped at once, copies of message 1 and
-    /// a late message 3 met with silence. Refused, nothing changed, when its state does not allow it, when it is an
-    /// earlier answer to a message the responder answered anew since ([`IllegalTransition`]), and while the table is
-    /// passive.
+    /// a late message 3 met with silence. Once the ISAKMP SA is over ([`Self::isakmp_over`]) it ends cancelled as that end
+    /// ends it ([`crate::ikev1::EndReason::TornDown`]), whatever the caller decided. Refused, nothing changed, when its
+    /// state does not allow it, when it is an earlier answer to a message the responder answered anew since
+    /// ([`IllegalTransition`]), and while the table is passive.
     pub fn conclude_responder(&self, id: ResponderId, outcome: Outcome) -> Result<ResponderState, IllegalTransition> {
         self.exchanges.conclude(id, outcome)
     }
 
     /// Ends the held gateway Quick Mode answer `id` with nothing sent (the daemon refused it, or its family changed):
-    /// parked, a copy of its message 1 may be answered anew (D9). Refused, nothing changed, when it is not held -- an
-    /// earlier answer to a message the responder answered anew since included ([`IllegalTransition`]).
+    /// parked, a copy of its message 1 may be answered anew (D9) -- but once the ISAKMP SA is over ([`Self::isakmp_over`])
+    /// cancelled instead, as that end ends it ([`crate::ikev1::EndReason::TornDown`]: nothing is answered anew under it).
+    /// Refused, nothing changed, when it is not held -- an earlier answer to a message the responder answered anew since
+    /// included ([`IllegalTransition`]).
     pub fn park_responder(&self, id: ResponderId) -> Result<ResponderState, IllegalTransition> {
         self.exchanges.park_responder(id)
     }
@@ -936,6 +940,16 @@ impl Phase1State {
     /// remembered.
     pub fn responder_state(&self, msgid: u32) -> Option<ResponderState> {
         self.exchanges.responder_state(msgid)
+    }
+
+    /// Whether the gateway's Delete of this ISAKMP SA was processed: an Informational of Protocol-Id ISAKMP that decrypted
+    /// under its keys and whose HASH(1) verified, read by a reader of an enabled exchange table -- never a datagram that
+    /// only looks like one. Terminal: from then on nothing of this side's goes out under this ISAKMP SA (no datagram built
+    /// with its keys: no message 2, no Quick Mode, no R-U-THERE or its ACK, no Delete), and every gateway Quick Mode in
+    /// progress ends as that end ends it ([`crate::ikev1::EndReason::TornDown`]); the caller's own sends under it ask this
+    /// first. Always `false` while the exchange table is passive ([`Self::enable_gateway_quick_mode`]).
+    pub fn isakmp_over(&self) -> bool {
+        self.exchanges.isakmp_over()
     }
 
     /// What the gateway's authenticated Informationals named since the last call -- its Deletes and

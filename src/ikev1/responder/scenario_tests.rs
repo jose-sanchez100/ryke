@@ -1829,3 +1829,319 @@ fn the_padding_of_a_message_1_is_counted_and_told_zero_or_not() {
         }
     }
 }
+
+// ---- The ISAKMP SA deleted by the gateway ----
+
+/// What a serving turn reads before a row of the tests below: the gateway's authenticated Delete of the ISAKMP SA, or a
+/// datagram that only looks like it -- which must change nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IsakmpRead {
+    /// The gateway's Delete of the ISAKMP SA: an Informational under the Phase 1, its HASH(1) right.
+    Delete,
+    /// The same with a byte of its first cipher block changed: decrypted, its HASH payload is not the one sent.
+    Altered,
+    /// Its HASH(1) computed under another SKEYID_a.
+    OtherHash,
+    /// The same short of its last cipher block, its header's length told so.
+    Truncated,
+    /// An authenticated Delete of an ESP SA nothing holds.
+    EspDelete,
+    /// An authenticated Delete of the ISAKMP SA of another cookie pair.
+    OtherIsakmpSa,
+}
+
+const ISAKMP_READS: [IsakmpRead; 6] = [IsakmpRead::Delete, IsakmpRead::Altered, IsakmpRead::OtherHash, IsakmpRead::Truncated, IsakmpRead::EspDelete, IsakmpRead::OtherIsakmpSa];
+
+/// The body of a Delete payload of `gw`'s ISAKMP SA (RFC 2408 §3.15: the cookie pair as its 16-octet SPI).
+fn isakmp_delete_body(gw: &Phase1State) -> Vec<u8> {
+    let mut body = IPSEC_DOI.to_be_bytes().to_vec();
+    body.extend_from_slice(&[protocol::ISAKMP, 16, 0, 1]);
+    body.extend_from_slice(&[gw.cky_i, gw.cky_r].concat());
+    body
+}
+
+impl IsakmpRead {
+    /// The datagram, as the gateway `gw` sends it.
+    fn datagram(self, gw: &Phase1State) -> Vec<u8> {
+        let delete = |gw: &Phase1State| gateway_informational(gw, 0x5E5E_0F01, &[(payload::DELETE, isakmp_delete_body(gw))]);
+        let other = |edit: fn(&mut Phase1State)| {
+            let mut other = gw.clone();
+            edit(&mut other);
+            other
+        };
+        match self {
+            IsakmpRead::Delete => delete(gw),
+            IsakmpRead::Altered => {
+                let mut altered = delete(gw);
+                altered[IsakmpHeader::LEN] ^= 0x01;
+                altered
+            }
+            IsakmpRead::OtherHash => delete(&other(|o| o.skeyid_a[0] ^= 0xFF)),
+            IsakmpRead::Truncated => {
+                let mut short = delete(gw);
+                short.truncate(short.len() - gw.enc_block);
+                let length = short.len() as u32;
+                short[24..28].copy_from_slice(&length.to_be_bytes());
+                short
+            }
+            IsakmpRead::EspDelete => {
+                let mut body = IPSEC_DOI.to_be_bytes().to_vec();
+                body.extend_from_slice(&[protocol::ESP, 4, 0, 1, 0x7A, 0x5E, 0x0F, 0x03]);
+                gateway_informational(gw, 0x5E5E_0F05, &[(payload::DELETE, body)])
+            }
+            IsakmpRead::OtherIsakmpSa => delete(&other(|o| o.cky_r[0] ^= 0xFF)),
+        }
+    }
+}
+
+impl World {
+    /// One serving turn over `messages` that may answer an R-U-THERE (its ACK draws a Message ID): what it sent.
+    fn serve_drawing(&self, messages: &[&[u8]]) -> Vec<Vec<u8>> {
+        let wire = Wire::carrying(&messages.iter().map(|m| on_the_wire(&self.client, m)).collect::<Vec<_>>());
+        informational::serve_turn(&wire, &self.client, &mut SeedEntropy::new(0x15A0), gateway(), 8, Duration::from_millis(20)).unwrap();
+        wire.messages(self.client.floated)
+    }
+
+    /// `read`, read by a serving turn: nothing is sent for it, and the ISAKMP SA is over only for the Delete itself.
+    #[track_caller]
+    fn reads(&self, read: IsakmpRead) {
+        assert!(self.serve_drawing(&[&read.datagram(&self.gw)]).is_empty(), "{read:?}: nothing answered for it");
+        assert_eq!(self.client.isakmp_over(), read == IsakmpRead::Delete, "{read:?}: the ISAKMP SA over only by its authenticated Delete");
+    }
+
+    /// Each message 1 the inbox gives now answered and, accepted, released: what went. `over`: whether the gateway deleted
+    /// the ISAKMP SA, so that the inbox gives none, whatever it kept.
+    #[track_caller]
+    fn answer_what_is_kept(&self, over: bool) -> Vec<Vec<u8>> {
+        let mut sent = Vec::new();
+        let kept = self.client.take_peer_quick_modes();
+        assert_eq!(kept.is_empty(), over, "the inbox gives {} message(s) 1", kept.len());
+        for quick in kept {
+            if let QuickVerdict::Accept(held) = self.answer(&quick) {
+                sent.push(self.release(held).1);
+            }
+        }
+        sent
+    }
+}
+
+/// What would go under the ISAKMP SA after the read ([`nothing_goes_under_an_isakmp_sa_the_gateway_deleted_and_what_only_looks_like_its_delete_changes_nothing`]).
+#[derive(Clone, Copy, Debug)]
+enum UnderIt {
+    /// The release of a message 2 held.
+    Release,
+    /// This side's resend of a message 2 released, due.
+    Resend,
+    /// A copy of the message 1 of an exchange answered, read once the spacing of two sendings passed.
+    CopyOfMessage1,
+    /// A new message 1 of the gateway's, read, then answered and released.
+    NewMessage1,
+    /// A message 1 kept before the read, taken after it, answered and released.
+    Message1Kept,
+    /// A message 1 taken before the read, answered and released after it.
+    Message1Taken,
+    /// A message 1 that waited for its family, offered again once the family is free, answered and released.
+    Message1Deferred,
+    /// The gateway's R-U-THERE: its ACK.
+    RUThere,
+    /// A repeat of the message a final message of ours answered: that final message again.
+    FinalAgain,
+    /// A Quick Mode of ours.
+    OurQuickMode,
+    /// An R-U-THERE of ours (a liveness probe).
+    Probe,
+}
+
+/// Once the gateway's authenticated Delete of the ISAKMP SA is read, nothing of this side's goes out under it -- no datagram
+/// built with its keys (RFC 2408 §5.15: the SAs a Delete lists "cannot be used with the transmitting entity") --: no message
+/// 2 released (the release refused, the exchange cancelled as the ISAKMP SA's end ends it), none resent at its plan, none
+/// for a copy of a message 1, no answer to a message 1 read after, kept before, taken before or deferred, no R-U-THERE-ACK,
+/// no final message of ours again, no Quick Mode of ours (`PeerTornDown`, nothing sent), no R-U-THERE of ours
+/// (`PeerTornDown`). Each row is played after each read: what only looks like that Delete -- altered, under another
+/// SKEYID_a, short of a block, a Delete of an ESP SA, another ISAKMP SA's -- changes nothing, and the same row sends what it
+/// always sent. Nothing a read itself sends.
+#[test]
+fn nothing_goes_under_an_isakmp_sa_the_gateway_deleted_and_what_only_looks_like_its_delete_changes_nothing() {
+    use UnderIt::*;
+    let ms = Duration::from_millis;
+    let rows = [Release, Resend, CopyOfMessage1, NewMessage1, Message1Kept, Message1Taken, Message1Deferred, RUThere, FinalAgain, OurQuickMode, Probe];
+    for (n, under) in rows.into_iter().enumerate() {
+        for read in ISAKMP_READS {
+            let case = format!("{under:?} after {read:?}");
+            let over = read == IsakmpRead::Delete;
+            let seed = 0xF200 + 0x10 * n as u64;
+            let mut w = World::new(false);
+            let sent: Vec<Vec<u8>> = match under {
+                Release => {
+                    let held = w.hold(&w.rekey(Primary, seed).0);
+                    let (id, qm2) = (held.id(), held.qm2().to_vec());
+                    w.reads(read);
+                    let wire = Wire::default();
+                    let released = (*held).release(&wire, &w.client, gateway(), w.clock.now());
+                    if over {
+                        assert_eq!(released.err(), Some(ReleaseError::IsakmpOver), "{case}");
+                        assert_eq!(w.client.exchanges.responder_state_of(id), Some(ResponderState::Cancelled(EndReason::TornDown)), "{case}");
+                    } else {
+                        assert!(released.is_ok(), "{case}");
+                        assert_eq!(wire.messages(false), [qm2.clone()], "{case}: message 2 as held");
+                    }
+                    wire.messages(false)
+                }
+                Resend => {
+                    w.client.rtt = RoundTrips::with_floor(ms(500));
+                    let (mut answered, _) = w.release(w.hold(&w.rekey(Primary, seed).0));
+                    w.reads(read);
+                    w.advance(ms(600));
+                    let wire = Wire::default();
+                    assert_eq!(answered.next_resend(w.clock.now()).is_some(), !over, "{case}: a resend planned only while the ISAKMP SA lives");
+                    assert_eq!(answered.resend_due(w.clock.now(), &wire, gateway()).unwrap(), !over, "{case}");
+                    wire.messages(false)
+                }
+                CopyOfMessage1 => {
+                    let (qm1, _) = w.rekey(Primary, seed);
+                    let (_answered, _) = w.release(w.hold(&qm1));
+                    w.reads(read);
+                    w.advance(ANSWER_SPACING);
+                    let read_as = w.read(&qm1);
+                    assert_eq!(read_as == Classified::Ignored(Ignored::IsakmpOver), over, "{case}: {read_as:?}");
+                    w.advance(ANSWER_SPACING);
+                    w.serve(&[&qm1]).1
+                }
+                NewMessage1 => {
+                    w.reads(read);
+                    let (qm1, _) = w.rekey(Primary, seed);
+                    let read_as = w.read(&qm1);
+                    let expected = if over { Classified::Ignored(Ignored::IsakmpOver) } else { Classified::PeerQuick { msgid: msgid_of(&qm1) } };
+                    assert_eq!(read_as, expected, "{case}");
+                    w.answer_what_is_kept(over)
+                }
+                Message1Kept => {
+                    let (qm1, _) = w.rekey(Primary, seed);
+                    assert_eq!(w.read(&qm1), Classified::PeerQuick { msgid: msgid_of(&qm1) }, "{case}");
+                    w.reads(read);
+                    w.answer_what_is_kept(over)
+                }
+                Message1Taken => {
+                    let (qm1, _) = w.rekey(Primary, seed);
+                    assert_eq!(w.read(&qm1), Classified::PeerQuick { msgid: msgid_of(&qm1) }, "{case}");
+                    let [quick] = <[PeerQuick; 1]>::try_from(w.client.take_peer_quick_modes()).expect("one entry");
+                    w.reads(read);
+                    match w.answer(&quick) {
+                        QuickVerdict::Accept(held) => vec![w.release(held).1],
+                        QuickVerdict::Silent(silence) => {
+                            assert_eq!((over, silence), (true, Silence::IsakmpOver), "{case}");
+                            Vec::new()
+                        }
+                        other => panic!("{case}: {other:?}"),
+                    }
+                }
+                Message1Deferred => {
+                    let first = w.hold(&w.rekey(Primary, seed).0);
+                    let (second, _) = w.rekey(Primary, seed + 1);
+                    assert!(matches!(w.offer(&second), QuickVerdict::Silent(Silence::Deferred(DeferReason::Busy))), "{case}");
+                    assert_eq!(w.client.park_responder(first.id()), Ok(Parked), "{case}");
+                    w.advance(ACCEPT_SPACING);
+                    w.reads(read);
+                    w.answer_what_is_kept(over)
+                }
+                RUThere => {
+                    w.reads(read);
+                    let probe = informational::build_r_u_there(&w.gw, &mut SeedEntropy::new(seed), 7).unwrap();
+                    w.serve_drawing(&[&probe])
+                }
+                FinalAgain => {
+                    let (theirs, _) = w.rekey(Primary, seed);
+                    w.client.finals.retain(&theirs, b"a final message of ours");
+                    w.reads(read);
+                    w.serve(&[&theirs]).1
+                }
+                OurQuickMode => {
+                    w.reads(read);
+                    let wire = Wire::default();
+                    let outcome = quick::create_child_with_lifetime(&wire, &w.client, &mut SeedEntropy::new(seed), gateway(), GCM, None, OURS_V4, GATEWAYS_V4, 3600, ms(5));
+                    assert_eq!(matches!(outcome, Err(crate::transport::DriverError::Ike(IkeError::PeerTornDown))), over, "{case}: {:?}", outcome.err());
+                    wire.messages(false)
+                }
+                Probe => {
+                    w.reads(read);
+                    let wire = Wire::default();
+                    let seen = informational::probe(&wire, &w.client, &mut SeedEntropy::new(seed), gateway(), 3, ms(5), 0x1111_1111, None).unwrap();
+                    let expected = if over { informational::Liveness::PeerTornDown } else { informational::Liveness::NoReply };
+                    assert_eq!(seen, expected, "{case}");
+                    wire.messages(false)
+                }
+            };
+            assert_eq!(sent.is_empty(), over, "{case}: {} datagrams sent", sent.len());
+        }
+    }
+}
+
+/// How an exchange of the responder's in progress ends ([`once_the_isakmp_sa_is_over_every_end_of_an_exchange_in_progress_is_the_isakmp_sas`]).
+#[derive(Clone, Copy, Debug)]
+enum EndBy {
+    /// Answered, abandoned by the caller (no proof).
+    Abandon,
+    /// Answered, proven by the caller (its message 3).
+    Prove,
+    /// Answered, cancelled by the caller for the disconnect.
+    Disconnect,
+    /// Held, parked by the caller.
+    Park,
+    /// Held, past its hold bound.
+    HoldBound,
+    /// Answered, past its time.
+    AnsweredBound,
+}
+
+/// Once the gateway's authenticated Delete of the ISAKMP SA is read, an exchange of the responder's in progress ends as that
+/// end ends it -- cancelled, `TornDown` -- whatever ends it: the caller's abandon, a late proof, the disconnect, a park, the
+/// hold bound, the answered one's time; that end is never overwritten by what comes after it. What only looks like that
+/// Delete changes nothing: each end is what it always was.
+#[test]
+fn once_the_isakmp_sa_is_over_every_end_of_an_exchange_in_progress_is_the_isakmp_sas() {
+    use EndBy::*;
+    let torn_down = ResponderState::Cancelled(EndReason::TornDown);
+    let rows = [
+        (Abandon, ResponderState::Abandoned(EndReason::NoProof)),
+        (Prove, ResponderState::Proven(Proof::Qm3)),
+        (Disconnect, ResponderState::Cancelled(EndReason::Disconnect)),
+        (Park, Parked),
+        (HoldBound, Parked),
+        (AnsweredBound, ResponderState::Abandoned(EndReason::Deadline)),
+    ];
+    for (n, (end, live)) in rows.into_iter().enumerate() {
+        for read in ISAKMP_READS {
+            let case = format!("{end:?} after {read:?}");
+            let over = read == IsakmpRead::Delete;
+            let w = World::new(false);
+            let held = w.hold(&w.rekey(Primary, 0xF300 + n as u64).0);
+            let (id, msgid) = (held.id(), held.msgid());
+            let _answered = matches!(end, Abandon | Prove | Disconnect | AnsweredBound).then(|| w.release(held));
+            w.reads(read);
+            let ended = match end {
+                Abandon => Some(w.client.conclude_responder(id, Outcome::Abandoned(EndReason::NoProof))),
+                Prove => Some(w.client.conclude_responder(id, Outcome::Proven(Proof::Qm3))),
+                Disconnect => Some(w.client.conclude_responder(id, Outcome::Cancelled(EndReason::Disconnect))),
+                Park => Some(w.client.park_responder(id)),
+                HoldBound => {
+                    w.advance(PEER_QM_HOLD_MAX);
+                    None
+                }
+                AnsweredBound => {
+                    w.advance(ANSWERED_FOR);
+                    None
+                }
+            };
+            let expected = if over { torn_down } else { live };
+            if let Some(ended) = ended {
+                assert_eq!(ended, Ok(expected), "{case}");
+            }
+            assert_eq!(w.client.responder_state(msgid), Some(expected), "{case}");
+            assert_eq!(w.client.responder_pending(Primary), None, "{case}: nothing in progress");
+            // Nothing asked after it overwrites that end.
+            let again = w.client.conclude_responder(id, Outcome::Cancelled(EndReason::Disconnect));
+            assert!(again.is_err(), "{case}: {again:?}");
+            assert_eq!(w.client.responder_state(msgid), Some(expected), "{case}: never overwritten");
+        }
+    }
+}

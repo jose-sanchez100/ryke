@@ -1487,6 +1487,10 @@ pub(crate) fn send_final_again(sock: &dyn IkeSocket, st: &Phase1State, peer: Soc
 /// build or send it never fails the rekey (the new SA is already live and the
 /// old one will expire on its own lifetime either way).
 fn delete_superseded(sock: &dyn IkeSocket, st: &Phase1State, entropy: &mut impl Entropy, peer: SocketAddr, old_local_spi: u32) {
+    if st.exchanges.isakmp_over() {
+        ike_debug!("INFORMATIONAL: no ESP Delete for superseded CHILD SA spi_in={old_local_spi:08x}: the gateway deleted the ISAKMP SA, nothing goes under it");
+        return;
+    }
     ike_debug!("INFORMATIONAL: sending ESP Delete for superseded CHILD SA spi_in={old_local_spi:08x} to {peer}");
     match informational::build_esp_delete(st, entropy, old_local_spi) {
         Ok(delete_msg) => {
@@ -1681,6 +1685,12 @@ fn quick_exchange_enabled(
     let msgid = IsakmpHeader::parse(&msg1)?.message_id;
     keep_in_progress(st, msgid, timeout);
     let outcome = (|| -> Result<(RekeyedChild, SaLifetime), DriverError> {
+        if st.exchanges.isakmp_over() {
+            // The gateway's authenticated Delete of the ISAKMP SA was processed (`Phase1State::isakmp_over`): no Quick Mode
+            // of ours goes under it (RFC 2408 §5.15), message 1 included.
+            ike_debug!("Quick Mode ({what}): msgid={msgid:08x} not sent -- the gateway deleted the ISAKMP SA, tunnel torn down");
+            return Err(IkeError::PeerTornDown.into());
+        }
         let msg2 = rtt::exchange(
             Some(&st.rtt),
             Some((timeout, QUICK_MODE_ATTEMPTS)),

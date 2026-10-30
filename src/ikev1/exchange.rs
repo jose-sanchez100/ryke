@@ -81,7 +81,7 @@ use super::payloads::{id_type, protocol, IPSEC_DOI};
 use super::phase1::Phase1State;
 use super::phase2;
 use super::responder::cache::{
-    DeferReason, HoldRefused, IllegalTransition, Outcome, PendingResponder, Retained, ResponderCache, ResponderCounters, ResponderEntry, ResponderEvents, ResponderId,
+    DeferReason, EndReason, HoldRefused, IllegalTransition, Outcome, PendingResponder, Retained, ResponderCache, ResponderCounters, ResponderEntry, ResponderEvents, ResponderId,
     ResponderState, Transition, Variant, ANSWERED_FOR, ANSWER_SPACING, DEFER_MAX, PARKED_FOR,
 };
 use crate::debug::ike_debug;
@@ -438,16 +438,19 @@ struct Books {
     /// The messages 1 of the peer's a copy with the Commit bit of was read, by Message ID and fingerprint,
     /// oldest first: at most [`COMMITS_REMEMBERED`] ([`ExchangeTable::note_commit`]).
     commits: VecDeque<(u32, [u8; 32])>,
+    /// Whether the gateway's authenticated Delete of this ISAKMP SA was processed ([`ExchangeTable::note_isakmp_sa_deleted`]):
+    /// terminal, never cleared ([`ExchangeTable::isakmp_over`]).
+    isakmp_over: bool,
 }
 
 impl Books {
-    /// Ends what has come to its time in the responder's cache at `now` ([`ResponderCache::sweep`]), and tells the
-    /// ledger when each family's exchange in progress ended, for the spacing of the next one
-    /// ([`MessageIdLedger::responder_concluded`]). Every method of the table that reads or changes an entry of the
-    /// cache calls it first, at the table's clock, so that no exchange is read as it was before its time came; only
-    /// the counters ([`ExchangeTable::count_responder`]) and the test accessors do without.
+    /// Ends what has come to its time in the responder's cache at `now` ([`ResponderCache::sweep`]: cancelled as the
+    /// ISAKMP SA's end ends it once that is over), and tells the ledger when each family's exchange in progress ended, for
+    /// the spacing of the next one ([`MessageIdLedger::responder_concluded`]). Every method of the table that reads or
+    /// changes an entry of the cache calls it first, at the table's clock, so that no exchange is read as it was before its
+    /// time came; only the counters ([`ExchangeTable::count_responder`]) and the test accessors do without.
     fn sweep_responders(&mut self, now: Instant) {
-        for (family, at) in self.responders.sweep(now) {
+        for (family, at) in self.responders.sweep(now, self.isakmp_over) {
             self.ids.responder_concluded(family, at);
         }
     }
@@ -660,8 +663,9 @@ impl ExchangeTable {
     /// Every message 1 the inbox holds, and every deferred one whose family the table no longer keeps
     /// ([`Self::defer_peer_quick`]: no gateway Quick Mode of the family in progress, the spacing after the last one
     /// past, room in the responder's cache), oldest read first; both are empty of them after it. A deferred message
-    /// that has waited [`DEFER_MAX`] is dropped instead (the ledger parked its exchange at that instant). Passive:
-    /// none.
+    /// that has waited [`DEFER_MAX`] is dropped instead (the ledger parked its exchange at that instant). Once the ISAKMP
+    /// SA is over ([`Self::isakmp_over`]): none, and what the inbox and the slots held is dropped, never to be answered.
+    /// Passive: none.
     pub(crate) fn take_inbox(&self) -> Vec<PeerQuick> {
         if !self.is_enabled() {
             return Vec::new();
@@ -670,6 +674,16 @@ impl ExchangeTable {
         let mut guard = self.books();
         let books = &mut *guard;
         books.sweep_responders(now);
+        if books.isakmp_over {
+            // Nothing goes under an ISAKMP SA the gateway deleted (`Self::isakmp_over`): what waits is never answered.
+            let dropped = books.inbox.entries.len() + books.deferred.iter().flatten().count();
+            books.inbox.entries.clear();
+            books.deferred = [None, None];
+            if dropped > 0 {
+                ike_debug!("QUICK: {dropped} gateway message(s) 1 kept -- dropped unanswered: the gateway deleted the ISAKMP SA");
+            }
+            return Vec::new();
+        }
         let mut taken = Vec::new();
         for family in [ChildFamily::Primary, ChildFamily::Ipv6] {
             let slot = msgid::family_index(family);
@@ -1095,9 +1109,11 @@ impl ExchangeTable {
     }
 
     /// Ends the gateway Quick Mode hold `id` as the caller decided, at the table's clock: [`ResponderCache::proven`],
-    /// [`ResponderCache::abandon`] or [`ResponderCache::cancel`]. The ledger ends the exchange (Done: no copy of its
-    /// message 1 is answered anew), and the spacing of its family's next gateway Quick Mode starts. Refused, nothing
-    /// changed, for an earlier hold of a message held again. Passive: refused.
+    /// [`ResponderCache::abandon`] or [`ResponderCache::cancel`] -- but once the ISAKMP SA is over ([`Self::isakmp_over`])
+    /// cancelled as its end ends it ([`EndReason::TornDown`]), whatever the caller asked: that end comes first, and nothing
+    /// asked after it (a disconnect, a bound, an abandon, a late proof) is what the exchange ended for. The ledger ends the
+    /// exchange (Done: no copy of its message 1 is answered anew), and the spacing of its family's next gateway Quick Mode
+    /// starts. Refused, nothing changed, for an earlier hold of a message held again. Passive: refused.
     pub(crate) fn conclude(&self, id: ResponderId, outcome: Outcome) -> Result<ResponderState, IllegalTransition> {
         let msgid = id.msgid();
         if !self.is_enabled() {
@@ -1114,6 +1130,7 @@ impl ExchangeTable {
             let books = &mut *guard;
             books.sweep_responders(now);
             let family = books.responders.get(msgid).map(|entry| entry.family);
+            let outcome = if books.isakmp_over { Outcome::Cancelled(EndReason::TornDown) } else { outcome };
             let state = match outcome {
                 Outcome::Proven(proof) => books.responders.proven(id, proof, now),
                 Outcome::Abandoned(reason) => books.responders.abandon(id, reason),
@@ -1132,8 +1149,9 @@ impl ExchangeTable {
     /// [`ResponderCache::park`] at the table's clock: the held exchange of the hold `id` ends with nothing sent, and
     /// the ledger parks it for [`PARKED_FOR`] -- a copy of its message 1 may be taken up again, at most
     /// [`msgid::RECONSIDER_MAX`] times in all, after which it is over -- and the spacing of its family's next one
-    /// starts. Refused, nothing changed, for a hold not held, an earlier hold of a message held again included.
-    /// Passive: refused.
+    /// starts. Once the ISAKMP SA is over ([`Self::isakmp_over`]) a hold held is cancelled instead, as that end ends it
+    /// ([`EndReason::TornDown`]: nothing is taken up again under it), and the ledger ends the exchange. Refused, nothing
+    /// changed, for a hold not held, an earlier hold of a message held again included. Passive: refused.
     pub(crate) fn park_responder(&self, id: ResponderId) -> Result<ResponderState, IllegalTransition> {
         let msgid = id.msgid();
         if !self.is_enabled() {
@@ -1145,11 +1163,17 @@ impl ExchangeTable {
             let books = &mut *guard;
             books.sweep_responders(now);
             let family = books.responders.get(msgid).map(|entry| entry.family);
-            let state = books.responders.park(id)?;
-            if !books.ids.park(msgid, now, now.checked_add(PARKED_FOR).unwrap_or(now)) {
-                ike_debug!("QUICK: gateway Quick Mode msgid={msgid:08x} not parked in the Message-ID ledger: taken up as often as it may be already, or no longer in progress");
+            if books.isakmp_over && books.responders.state_of(id) == Some(ResponderState::Held) {
+                let state = books.responders.cancel(id, EndReason::TornDown)?;
+                books.ids.finish(msgid, now, MidEnd::Done);
+                (family, state)
+            } else {
+                let state = books.responders.park(id)?;
+                if !books.ids.park(msgid, now, now.checked_add(PARKED_FOR).unwrap_or(now)) {
+                    ike_debug!("QUICK: gateway Quick Mode msgid={msgid:08x} not parked in the Message-ID ledger: taken up as often as it may be already, or no longer in progress");
+                }
+                (family, state)
             }
-            (family, state)
         };
         if let Some(family) = family {
             self.responder_concluded(family, now);
@@ -1298,17 +1322,33 @@ impl ExchangeTable {
         self.books().deferred.iter().flatten().map(|quick| quick.msgid).collect()
     }
 
-    /// Records the facts of an ISAKMP SA deleted on every gateway Quick Mode in progress ([`ResponderEvents::torn_down`]).
-    pub(crate) fn note_responders_torn_down(&self) {
+    /// The gateway deleted this ISAKMP SA: [`classify`] read a Delete payload of Protocol-Id ISAKMP in an Informational that
+    /// decrypted under the Phase 1 keys and whose HASH(1) verified (RFC 2409 §5.7) -- nothing else calls this, so a datagram
+    /// that only looks like one (another key, a HASH that fails, garbage, a Delete of an ESP SA, another cookie pair) never
+    /// does. Recorded as the fact of every gateway Quick Mode in progress ([`ResponderEvents::torn_down`]), and as the table's
+    /// terminal fact ([`Self::isakmp_over`]), never cleared. Passive: nothing.
+    pub(crate) fn note_isakmp_sa_deleted(&self) {
         if !self.is_enabled() {
             return;
         }
         let now = self.now();
         let mut books = self.books();
         books.sweep_responders(now);
+        books.isakmp_over = true;
         for entry in books.responders.entries_mut().filter(|entry| entry.state.in_progress()) {
             entry.facts.torn_down = true;
         }
+    }
+
+    /// Whether the gateway's authenticated Delete of this ISAKMP SA was processed ([`Self::note_isakmp_sa_deleted`]). From
+    /// then on nothing of this side's goes out under it -- no datagram built with its keys: RFC 2408 §5.15, "upon receipt of
+    /// a Delete message the SAs listed in the Security Parameter Index (SPI) field of the Delete payload cannot be used with
+    /// the transmitting entity", and "Deletion of Security Associations MUST always be performed under the protection of an
+    /// ISAKMP SA" --: no message 2 released or sent again, no copy of a message 1 answered, no message 1 taken up or refused,
+    /// no Quick Mode of ours, no R-U-THERE or its ACK, no Delete. Every exchange of the responder's in progress ends as that
+    /// end ends it ([`EndReason::TornDown`]), whatever it is asked to end for. Passive: `false`.
+    pub(crate) fn isakmp_over(&self) -> bool {
+        self.is_enabled() && self.books().isakmp_over
     }
 
     /// Records a Commit bit read on a copy of one of the messages of the responder's exchange `msgid`
@@ -1380,7 +1420,8 @@ impl ExchangeTable {
     /// encryption handed out last, byte for byte -- the one the release sent, or the one a reader answered the latest
     /// copy of message 1 with, under that copy's last cipher block (POLICY: the gateway reads a message 2 only under the
     /// last block of the message 1 it sent, and the copy answered last is the best guess of which one that is). `None`
-    /// when the hold is no longer answered, or message 2 went less than [`ANSWER_SPACING`] ago.
+    /// when the hold is no longer answered, message 2 went less than [`ANSWER_SPACING`] ago, or the ISAKMP SA is over
+    /// ([`Self::isakmp_over`]).
     pub(crate) fn resend_answer(&self, id: ResponderId) -> Option<Vec<u8>> {
         if !self.is_enabled() {
             return None;
@@ -1389,6 +1430,9 @@ impl ExchangeTable {
         let mut guard = self.books();
         let books = &mut *guard;
         books.sweep_responders(now);
+        if books.isakmp_over {
+            return None;
+        }
         let entry = books.responders.get_hold_mut(id).filter(|entry| entry.state == ResponderState::Answered)?;
         if entry.last_answer.is_some_and(|last| now.saturating_duration_since(last) < ANSWER_SPACING) {
             return None;
@@ -1836,6 +1880,10 @@ pub(crate) enum Ignored {
     /// A Quick Mode message under the id of a gateway Quick Mode the responder holds, answered or proved,
     /// not answered and recording nothing but what is said.
     Responder(ResponderDrop),
+    /// A message other than an Informational under an ISAKMP SA the gateway deleted
+    /// ([`ExchangeTable::isakmp_over`]): not read at all -- no copy of a message 1 answered, no message 1
+    /// kept, no message 3 recorded, no final message of ours sent again: nothing goes under that SA.
+    IsakmpOver,
 }
 
 /// Why a Quick Mode message under the id of a responder exchange of this side got no answer
@@ -2007,7 +2055,9 @@ pub(crate) enum Classified {
 ///
 /// In this order, every step before anything of the datagram is decrypted unless it says so:
 /// 1. The framing and the ISAKMP SA: no marker on a floated tunnel, or no header that parses, is no
-///    ISAKMP message; another cookie pair is [`Classified::Foreign`] (traced once per pair).
+///    ISAKMP message; another cookie pair is [`Classified::Foreign`] (traced once per pair). Once the
+///    gateway's authenticated Delete of this ISAKMP SA was processed ([`ExchangeTable::isakmp_over`]),
+///    anything but an Informational is [`Ignored::IsakmpOver`], not read.
 /// 2. A Quick Mode message:
 ///    - a bit-exact repeat of a peer message a final message of ours answered is
 ///      [`Classified::ResendFinal`], whatever the ledger holds of its id: the peer asking again for a
@@ -2067,6 +2117,10 @@ pub(crate) fn classify(st: &Phase1State, datagram: &[u8], expect_ack_seq: Option
             ike_debug!("a datagram for another ISAKMP SA -- ignored (written once per cookie pair)");
         }
         return Classified::Foreign;
+    }
+    if header.exchange_type != exchange::INFORMATIONAL && st.exchanges.isakmp_over() {
+        ike_debug!("a message of exchange type {} under the ISAKMP SA the gateway deleted -- not read, nothing goes under it", header.exchange_type);
+        return Classified::Ignored(Ignored::IsakmpOver);
     }
     let now = st.exchanges.now();
     match header.exchange_type {
@@ -2232,9 +2286,10 @@ fn classify_informational(st: &Phase1State, header: &IsakmpHeader, message: &[u8
         seen.keep(st, named.event(now));
     }
     if seen.isakmp_deleted {
-        // A fact of every gateway Quick Mode in progress, whoever reads it: the ISAKMP SA it runs under is
-        // deleted (the meaning a Delete of Protocol-Id ISAKMP has always had here, whatever SPI it names).
-        st.exchanges.note_responders_torn_down();
+        // A fact of every gateway Quick Mode in progress, whoever reads it, and the table's terminal one: the ISAKMP SA
+        // is deleted (the meaning a Delete of Protocol-Id ISAKMP has always had here, whatever SPI it names), by a
+        // message that authenticated above -- one that does not never comes here.
+        st.exchanges.note_isakmp_sa_deleted();
     }
     for notify in payloads.iter().filter(|p| p.payload_type == payload::NOTIFY) {
         seen.read_notify(st, &notify.data, expect_ack_seq, now);
@@ -3926,6 +3981,78 @@ mod tests {
         let esp_only = informational(&gateway, 0x3003, &[as_pair(esp_delete(&[0x0E02])), as_pair(esp_delete(&[0x0E03]))]);
         let Classified::Informational(seen) = classify(&client, &esp_only, None) else { panic!("not read") };
         assert!(!seen.isakmp_deleted && seen.error_notifies.is_empty(), "{seen:?}");
+    }
+
+    /// The table's terminal fact that the ISAKMP SA is over ([`ExchangeTable::isakmp_over`]) is set by one thing only: an
+    /// Informational that decrypts under this ISAKMP SA's keys and whose HASH(1) verifies, carrying a Delete payload of
+    /// Protocol-Id ISAKMP (whatever SPI it names, as such a Delete has always been read here). Nothing that only looks like
+    /// one sets it: the same Delete with a byte of its first cipher block changed, its HASH(1) computed under another
+    /// SKEYID_a, encrypted under another key, short of its last cipher block, sent under another cookie pair, a Delete of an
+    /// ESP SA, the ISAKMP Delete payload in a Quick Mode message. Once set it stays: a later Informational is still read
+    /// (what it names kept), a later Quick Mode message is not read at all. A passive table never knows it.
+    #[test]
+    fn only_an_authenticated_delete_of_the_isakmp_sa_makes_the_isakmp_sa_over_and_it_stays_so() {
+        fn cookies_of(gw: &Phase1State) -> [u8; 16] {
+            let mut cookies = [0u8; 16];
+            cookies[..8].copy_from_slice(&gw.cky_i);
+            cookies[8..].copy_from_slice(&gw.cky_r);
+            cookies
+        }
+        fn the_delete(gw: &Phase1State) -> Vec<u8> {
+            informational(gw, 0x3201, &[as_pair(isakmp_delete(cookies_of(gw)))])
+        }
+        fn other(gw: &Phase1State, edit: fn(&mut Phase1State)) -> Phase1State {
+            let mut other = gw.clone();
+            edit(&mut other);
+            other
+        }
+        type Build = fn(&Phase1State) -> Vec<u8>;
+        let rows: [(&str, Build, bool); 9] = [
+            ("the gateway's authenticated Delete of the ISAKMP SA", the_delete, true),
+            ("an authenticated ISAKMP Delete naming another SPI", |gw| informational(gw, 0x3203, &[as_pair(isakmp_delete([0x5A; 16]))]), true),
+            (
+                "a byte of its first cipher block changed",
+                |gw| {
+                    let mut altered = the_delete(gw);
+                    altered[IsakmpHeader::LEN] ^= 0x01;
+                    altered
+                },
+                false,
+            ),
+            ("its HASH(1) under another SKEYID_a", |gw| the_delete(&other(gw, |o| o.skeyid_a[0] ^= 0xFF)), false),
+            ("encrypted under another key", |gw| the_delete(&other(gw, |o| o.enc_key[0] ^= 0xFF)), false),
+            (
+                "short of its last cipher block",
+                |gw| {
+                    let mut short = the_delete(gw);
+                    short.truncate(short.len() - gw.enc_block);
+                    let length = short.len() as u32;
+                    short[24..28].copy_from_slice(&length.to_be_bytes());
+                    short
+                },
+                false,
+            ),
+            ("under another cookie pair", |gw| the_delete(&other(gw, |o| o.cky_r[0] ^= 0xFF)), false),
+            ("an authenticated Delete of an ESP SA", |gw| informational(gw, 0x3205, &[as_pair(esp_delete(&[0x0E07]))]), false),
+            ("the ISAKMP Delete payload in a Quick Mode message", |gw| gateway_message(gw, exchange::QUICK, 0x3207, 0, &[as_pair(isakmp_delete(cookies_of(gw)))]), false),
+        ];
+        for (what, build, over) in rows {
+            let (client, gateway, _clock) = enabled_pair();
+            classify(&client, &build(&gateway), None);
+            assert_eq!((client.exchanges.isakmp_over(), client.isakmp_over()), (over, over), "{what}");
+            if !over {
+                continue;
+            }
+            let later = informational(&gateway, 0x3209, &[as_pair(esp_delete(&[0x0E09]))]);
+            let Classified::Informational(seen) = classify(&client, &later, None) else { panic!("{what}: a later Informational not read") };
+            assert_eq!(seen.events_pushed, 1, "{what}: what it names kept");
+            assert_eq!(classify(&client, &gateway_qm1(&gateway, 0x3211, None), None), Classified::Ignored(Ignored::IsakmpOver), "{what}: a later Quick Mode message not read");
+            assert!(client.take_peer_quick_modes().is_empty(), "{what}");
+            assert!(client.isakmp_over(), "{what}: it stays");
+        }
+        let passive = ExchangeTable::passive();
+        passive.note_isakmp_sa_deleted();
+        assert!(!passive.isakmp_over(), "a passive table never knows the ISAKMP SA over");
     }
 
     /// An Informational is read before when the ledger held its Message ID already as an exchange of the

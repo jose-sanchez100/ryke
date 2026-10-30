@@ -662,7 +662,10 @@ pub fn peek(
 /// should keep using [`peek`] only, exactly as before this function existed.
 /// `current_peer_spi`/`current_peer_spi_ipv6` are the same as [`peek`]'s.
 /// With the exchange table on, the answer is [`Liveness::Alive`] (the ACK came)
-/// or [`Liveness::NoReply`]: a Delete is kept for the caller as for [`peek`].
+/// or [`Liveness::NoReply`]: a Delete is kept for the caller as for [`peek`]
+/// -- but once the ISAKMP SA is over ([`Phase1State::isakmp_over`]: the
+/// gateway's authenticated Delete of it processed) it is
+/// [`Liveness::PeerTornDown`], no R-U-THERE sent and the socket not read.
 pub fn probe(
     sock: &dyn IkeSocket,
     st: &Phase1State,
@@ -673,6 +676,12 @@ pub fn probe(
     current_peer_spi: u32,
     current_peer_spi_ipv6: Option<u32>,
 ) -> Result<Liveness, DriverError> {
+    if st.exchanges.isakmp_over() {
+        // Only an enabled table knows it (`Phase1State::isakmp_over`): the gateway's authenticated Delete of the ISAKMP SA
+        // was processed, and nothing goes under it -- an R-U-THERE no more than anything else.
+        ike_debug!("DPD: no R-U-THERE seq={seq} sent: the gateway deleted the ISAKMP SA -- torn down");
+        return Ok(Liveness::PeerTornDown);
+    }
     let msg = build_r_u_there(st, entropy, seq)?;
     ike_debug!("DPD: sending R-U-THERE seq={seq} to {peer}");
     send_ike(sock, st, peer, &msg)?;
@@ -747,9 +756,26 @@ fn serve_datagram(sock: &dyn IkeSocket, st: &Phase1State, entropy: &mut impl Ent
 
 /// The answers [`serve_datagram`] sends for a datagram [`table::classify`] read as `classified`, for a
 /// reader that looks at what it is first: the wait of a Quick Mode of ours takes the messages under its
-/// own id out before it hands the rest here.
+/// own id out before it hands the rest here. None once the gateway deleted the ISAKMP SA -- by this very
+/// datagram too ([`Phase1State::isakmp_over`]): each of them is built with its keys, and nothing goes under
+/// it; what the datagram told is reported all the same.
 pub(crate) fn serve_classified(sock: &dyn IkeSocket, st: &Phase1State, entropy: &mut impl Entropy, peer: SocketAddr, classified: &Classified) -> Served {
     let mut served = Served::default();
+    if st.exchanges.isakmp_over() {
+        let answers = match classified {
+            Classified::ResendFinal(_) | Classified::AnswerAgain { .. } | Classified::RefusalAgain { .. } => true,
+            Classified::Informational(seen) => {
+                served.ack_matched = seen.ack_matched;
+                served.events_pushed = seen.events_pushed;
+                !seen.r_u_there.is_empty()
+            }
+            _ => false,
+        };
+        if answers {
+            ike_debug!("nothing answered for a datagram of the gateway's: it deleted the ISAKMP SA, and nothing goes under it");
+        }
+        return served;
+    }
     match classified {
         Classified::ResendFinal(final_message) => super::quick::send_final_again(sock, st, peer, final_message),
         Classified::RouteToOwn { msgid, .. } => {
@@ -1852,6 +1878,8 @@ pub(crate) mod tests {
 
     /// With the table on, `probe` waits for its own ACK past a Delete of the ISAKMP SA and an ACK of another
     /// probe -- the Delete is kept, not a verdict -- and without its ACK it is `NoReply`, the Delete kept the same.
+    /// A probe once that Delete was read sends nothing: the ISAKMP SA is over (`Phase1State::isakmp_over`), and
+    /// an R-U-THERE is built with its keys -- `PeerTornDown`, the socket not read.
     #[test]
     fn an_enabled_probe_keeps_a_delete_for_the_reader_and_waits_for_its_own_ack() {
         let (mut client_st, gw_st) = phase1_pair();
@@ -1866,10 +1894,19 @@ pub(crate) mod tests {
         assert_eq!(sock.sent().len(), 1, "the R-U-THERE, and nothing else");
         let events = client_st.drain_peer_events();
         assert!(matches!(events.as_slice(), [PeerEvent::Delete { protocol: protocol::ISAKMP, .. }]), "{events:?}");
-        let sock = Scripted::with([isakmp, wrong_ack]);
+        let sock = Scripted::with([isakmp.clone(), wrong_ack.clone()]);
         let got = probe(&sock, &client_st, &mut SeedEntropy::new(0x6203), gateway_addr(), 77, Duration::from_secs(5), 0x1234, None).unwrap();
+        assert_eq!(got, Liveness::PeerTornDown, "the ISAKMP SA over since the Delete was read");
+        assert!(sock.sent().is_empty(), "no R-U-THERE under it");
+        assert!(client_st.drain_peer_events().is_empty(), "nothing read");
+        // The same without its ACK on an ISAKMP SA that has read no Delete of itself yet: `NoReply`, the Delete kept.
+        let (mut client_st, _) = phase1_pair();
+        enable(&mut client_st);
+        let sock = Scripted::with([isakmp, wrong_ack]);
+        let got = probe(&sock, &client_st, &mut SeedEntropy::new(0x6204), gateway_addr(), 77, Duration::from_secs(5), 0x1234, None).unwrap();
         assert_eq!(got, Liveness::NoReply);
-        assert_eq!(client_st.drain_peer_events().len(), 1, "the Delete again, kept again");
+        assert_eq!(sock.sent().len(), 1, "the R-U-THERE, and nothing else");
+        assert_eq!(client_st.drain_peer_events().len(), 1, "the Delete kept");
     }
 
     /// With the table on, every R-U-THERE is answered, a repeat of one answered before included, and on a

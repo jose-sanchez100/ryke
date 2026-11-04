@@ -1983,7 +1983,7 @@ fn nothing_goes_under_an_isakmp_sa_the_gateway_deleted_and_what_only_looks_like_
                         assert_eq!(w.client.exchanges.responder_state_of(id), Some(ResponderState::Cancelled(EndReason::TornDown)), "{case}");
                     } else {
                         assert!(released.is_ok(), "{case}");
-                        assert_eq!(wire.messages(false), [qm2.clone()], "{case}: message 2 as held");
+                        assert_eq!(wire.messages(false), std::slice::from_ref(&qm2), "{case}: message 2 as held");
                     }
                     wire.messages(false)
                 }

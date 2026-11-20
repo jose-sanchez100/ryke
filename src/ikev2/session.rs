@@ -494,6 +494,36 @@ impl DeleteReport {
     }
 }
 
+/// What came of the Delete of the IKE SA by
+/// [`LivenessSession::close_reported`]. A local account: none of these says
+/// that the peer received the Delete or deleted anything. That Delete always
+/// goes in one datagram: sealed under any cipher this crate implements, it
+/// is smaller than the smallest IKE message a [`DatagramLimit`] leaves room
+/// for, so it never goes in fragments (RFC 7383).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IkeDeleteOutcome {
+    /// Its first send was accepted by the local socket (`send_to` returned
+    /// `Ok` for its datagram), and `acknowledged` says whether the peer's
+    /// authentic answer to it -- a response on the current IKE SA under the
+    /// Delete's own Message ID, other than `INVALID_SYNTAX` -- was read
+    /// within the best-effort wait for it: 1.5 s in all, the Delete sent
+    /// three times 500 ms apart, or as
+    /// [`LivenessSession::set_first_retransmit`] spreads its sends over the
+    /// same 1.5 s. A wait that ended otherwise -- no answer, a retransmission
+    /// or a read that failed, the peer tearing the tunnel down meanwhile or
+    /// answering `INVALID_SYNTAX` -- is `acknowledged: false`, never a
+    /// failure to send.
+    Sent { acknowledged: bool },
+    /// Built, and its first send failed at the socket (`send_to` returned an
+    /// error for its one datagram): not sent. The error, as text.
+    NotSent(String),
+    /// Nothing to send, and why: `"ike_sa_ended"` (the IKE SA is over
+    /// already: the peer answered a request of ours `INVALID_SYNTAX`, after
+    /// which it "is deleted without needing an explicit Delete payload", RFC
+    /// 7296 §2.21.3).
+    NotOwed(&'static str),
+}
+
 /// Why the session sent, of itself, the Delete of a CHILD SA no call of the
 /// caller's asked for -- see [`InternalChildDelete`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1246,6 +1276,16 @@ impl LivenessSession {
     /// An answer to a crossed rekey held for a negotiated rekey of ours goes
     /// just before the first retransmission ([`Self::send_crossed_answer`]).
     fn send_and_await(&mut self, request: &Outgoing, expected_mid: u32, timeout: Duration) -> Result<Liveness, DriverError> {
+        self.send_and_await_noting(request, expected_mid, timeout, &mut false)
+    }
+
+    /// [`Self::send_and_await`], setting `sent_once` once the first send of
+    /// `request` was accepted by the socket, `send_to` answering `Ok` for each
+    /// of its datagrams: an error returned with it set came after that send
+    /// (a retransmission's or a read's), one returned with it clear is the
+    /// first send's own -- of a request in several datagrams, those before
+    /// the one refused may have left.
+    fn send_and_await_noting(&mut self, request: &Outgoing, expected_mid: u32, timeout: Duration, sent_once: &mut bool) -> Result<Liveness, DriverError> {
         let waits = retransmit_waits(self.first_retransmit, timeout);
         let early = early_first_retransmit(self.first_retransmit, timeout).is_some();
         let mut last = Liveness::NoReply;
@@ -1257,6 +1297,7 @@ impl LivenessSession {
                 ike_debug!("INFORMATIONAL: retransmitting to {} (attempt {})", self.dest, attempt_note(early, attempt, waits.len(), first_sent));
             }
             request.send(&self.sock, self.dest)?;
+            *sent_once = true;
             last = self.recv_and_classify(wait, Some(&mut answer))?;
             if last != Liveness::NoReply {
                 return Ok(last);
@@ -1314,8 +1355,11 @@ impl LivenessSession {
     /// the gateway never heard about it and kept its side of the IKE/CHILD
     /// SAs around until their own lifetime/DPD eventually expired them.
     /// Best-effort: the local teardown that follows a call to this doesn't
-    /// depend on the peer ever seeing this message, so a missing ack (or any
-    /// I/O error past the initial send) is not surfaced as a hard failure.
+    /// depend on the peer ever seeing this message, so neither a missing ack
+    /// nor any I/O error of the send itself is surfaced as a hard failure:
+    /// `Ok` once the Delete was built, also when its first send failed, and
+    /// also, sending nothing, for an IKE SA an `INVALID_SYNTAX` answer ended
+    /// already (RFC 7296 §2.21.3) -- [`Self::close_reported`] says which.
     /// It may use the Message IDs kept back for ending the IKE SA (see
     /// [`Self::message_ids_exhausted`]); with none left at all it fails with
     /// [`IkeError::MessageIdsExhausted`], having sent nothing. A rekey of the
@@ -1327,6 +1371,18 @@ impl LivenessSession {
     /// So is the answer to a crossed rekey held for a negotiated rekey of ours
     /// ([`Self::negotiate_rekey`]).
     pub fn close(&mut self) -> Result<(), DriverError> {
+        self.close_reported().map(|_| ())
+    }
+
+    /// [`Self::close`], the same steps and the same datagrams, reporting what
+    /// came of the IKE SA's Delete ([`IkeDeleteOutcome`]) instead of dropping
+    /// it: [`IkeDeleteOutcome::Sent`] once its first send was accepted by the
+    /// socket, whatever the wait for the answer came to after;
+    /// [`IkeDeleteOutcome::NotSent`] when that first send failed;
+    /// [`IkeDeleteOutcome::NotOwed`] `"ike_sa_ended"`, nothing sent, for an
+    /// IKE SA an `INVALID_SYNTAX` answer ended. Errs, sending nothing, where
+    /// `close` does: no Message ID left, or the request could not be built.
+    pub fn close_reported(&mut self) -> Result<IkeDeleteOutcome, DriverError> {
         if self.peer_child.held.take().is_some() {
             ike_debug!("CREATE_CHILD_SA: closing with a rekey of the peer's held -- dropped unanswered");
         }
@@ -1342,14 +1398,16 @@ impl LivenessSession {
         if self.ike.ended {
             // RFC 7296 §2.21.3: an `INVALID_SYNTAX` answer deleted it already,
             // "without needing an explicit Delete payload".
-            return Ok(());
+            return Ok(IkeDeleteOutcome::NotOwed("ike_sa_ended"));
         }
         self.delete_ike_sa("graceful disconnect")
     }
 
     /// Send a Delete for the current IKE SA, on that SA, and best-effort wait
-    /// for the ack. `why` only labels the debug output.
-    fn delete_ike_sa(&mut self, why: &str) -> Result<(), DriverError> {
+    /// for the ack. `why` only labels the debug output. What came of it, as
+    /// [`Self::close_reported`] reports it; the IKE SA rekeys, which only log
+    /// a failure, take its `Err` alone.
+    fn delete_ike_sa(&mut self, why: &str) -> Result<IkeDeleteOutcome, DriverError> {
         let mid = self.alloc_ending_message_id()?;
         let mut iv = [0u8; 8];
         OsEntropy::new()?.fill(&mut iv);
@@ -1360,9 +1418,15 @@ impl LivenessSession {
         // Best-effort ack wait -- RFC 7296 says the requester may consider
         // the SA closed immediately, it doesn't need to wait for this.
         self.ike.closing = true;
-        let _ = self.send_and_await(&request, mid, Duration::from_millis(500));
+        let mut sent_once = false;
+        let waited = self.send_and_await_noting(&request, mid, Duration::from_millis(500), &mut sent_once);
         self.ike.closing = false;
-        Ok(())
+        Ok(match waited {
+            Ok(liveness) => IkeDeleteOutcome::Sent { acknowledged: liveness == Liveness::Alive },
+            // A retransmission or a read failed: the first send went all the same.
+            Err(_) if sent_once => IkeDeleteOutcome::Sent { acknowledged: false },
+            Err(e) => IkeDeleteOutcome::NotSent(e.to_string()),
+        })
     }
 
     /// Whether this tunnel was connected with a PFS group configured (a DH
@@ -6138,6 +6202,333 @@ mod tests {
         let mut liveness =
             LivenessSession { sock: probe_sock, sa: init_sa, dest: unreachable, float: false, next_message_id: 2, cipher: SkCipher::Aes256Gcm, pfs: PfsPolicy::none(), child_local_spi: 0, child_peer_spi: 0, external_rx: None, child6: None, cfg_subnets6: Vec::new(), child_carries_ipv6: false, child_ts: ChildScopes::default(), ike: IkeSaState::new(), peer_child: PeerChildState::default(), primary_child_alive: true, peer_requests: PeerRequests::default(), datagram_limit: DatagramLimit::DEFAULT, first_retransmit: None };
         liveness.close().unwrap();
+    }
+
+    /// The ways the close of a session can go, each set up by [`closed_as`].
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum CloseCase {
+        /// The gateway answers the IKE SA's Delete.
+        Acked,
+        /// The gateway takes it and never answers: the session waits out
+        /// its three sends.
+        Silent,
+        /// The IKE SA ended first: the gateway answered a liveness check
+        /// `INVALID_SYNTAX`, "fatal in both peers" (RFC 7296 §2.21.3).
+        Ended,
+        /// No Message ID left at all, not even the last ones kept back for
+        /// ending the IKE SA.
+        Exhausted,
+        /// The first send fails at the socket: the gateway's address is made
+        /// an IPv6 one, which the session's IPv4 socket cannot send to
+        /// (`send_to` fails, unprivileged), so nothing leaves the host.
+        FirstSendFails,
+    }
+
+    const CLOSE_CASES: [CloseCase; 5] = [CloseCase::Acked, CloseCase::Silent, CloseCase::Ended, CloseCase::Exhausted, CloseCase::FirstSendFails];
+
+    /// What a close put on the wire, as the gateway read it, and the Message
+    /// ID the session was to use next after it.
+    #[derive(Debug, PartialEq)]
+    struct CloseWire {
+        /// Each datagram's Message ID if it is, byte for byte, the IKE SA's
+        /// Delete that `build_informational` seals on the session's IKE SA
+        /// with that Message ID and the IV the datagram carries; `None` for
+        /// any other. (The IV comes from the OS's CSPRNG, so the bytes
+        /// themselves cannot repeat from one run to the next; given the IV,
+        /// every other byte is fixed.)
+        deletes: Vec<Option<u32>>,
+        /// Whether every datagram is the first one again, byte for byte
+        /// (RFC 7296 §2.1).
+        same_bytes: bool,
+        next_message_id: u32,
+    }
+
+    impl CloseWire {
+        fn of(sa: &CompletedSaInit, sent: &[Vec<u8>], next_message_id: u32) -> CloseWire {
+            let delete = [(PayloadType::Delete, Delete::ike_sa().to_bytes())];
+            let deletes = sent
+                .iter()
+                .map(|datagram| {
+                    let mid = IkeHeader::parse(datagram).ok()?.message_id;
+                    // The IKE header, the SK payload's generic header, then its IV (AES-GCM, `liveness_sa_pair`).
+                    let iv: [u8; 8] = datagram.get(32..40)?.try_into().ok()?;
+                    (build_informational(sa, mid, false, &delete, &iv).ok()? == *datagram).then_some(mid)
+                })
+                .collect();
+            CloseWire { deletes, same_bytes: sent.iter().all(|d| Some(d) == sent.first()), next_message_id }
+        }
+    }
+
+    /// A session facing a gateway of its own, set up as `case` has it, then
+    /// closed by `close`: what `close` returned, and what the closing put on
+    /// the wire.
+    fn closed_as<R>(case: CloseCase, close: impl FnOnce(&mut LivenessSession) -> R) -> (R, CloseWire) {
+        let (init_sa, resp_sa) = liveness_sa_pair();
+        let gateway = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut liveness = session_facing(&gateway, init_sa.clone(), None);
+        match case {
+            CloseCase::Acked | CloseCase::Silent => {}
+            CloseCase::Ended => {
+                // Waiting ahead of the liveness check, which goes out under Message ID 2.
+                let answer = gateway_error_answer(&resp_sa, 2, ExchangeType::Informational, notify_type::INVALID_SYNTAX);
+                gateway.send_to(&answer, liveness.sock.local_addr().unwrap()).unwrap();
+                assert_eq!(liveness.probe(Duration::from_secs(2)).unwrap(), Liveness::PeerTornDown, "the IKE SA ended");
+                assert_eq!(all_sent_to(&gateway).len(), 1, "the liveness check, and nothing else, went before the close");
+            }
+            CloseCase::Exhausted => liveness.next_message_id = u32::MAX,
+            CloseCase::FirstSendFails => liveness.dest = "[::1]:500".parse().unwrap(),
+        }
+        let (closed, sent) = if case == CloseCase::Acked {
+            with_informationals_answered(&gateway, &resp_sa, || close(&mut liveness))
+        } else {
+            let closed = close(&mut liveness);
+            (closed, all_sent_to(&gateway))
+        };
+        (closed, CloseWire::of(&init_sa, &sent, liveness.next_message_id))
+    }
+
+    /// What `close` returned and put on the wire in each case before
+    /// [`LivenessSession::close_reported`] was added, recorded from that
+    /// code: `close` returns `Ok` whenever it built the Delete, sent or not.
+    fn close_as_recorded(case: CloseCase) -> (&'static str, CloseWire) {
+        let wire = |deletes: Vec<Option<u32>>, next_message_id| CloseWire { deletes, same_bytes: true, next_message_id };
+        match case {
+            CloseCase::Acked => ("Ok", wire(vec![Some(2)], 3)),
+            CloseCase::Silent => ("Ok", wire(vec![Some(2); 3], 3)),
+            CloseCase::Ended => ("Ok", wire(Vec::new(), 3)),
+            CloseCase::Exhausted => ("Err(MessageIdsExhausted)", wire(Vec::new(), u32::MAX)),
+            CloseCase::FirstSendFails => ("Ok", wire(Vec::new(), 3)),
+        }
+    }
+
+    /// `close`'s result, as [`close_as_recorded`] names it.
+    fn close_result(closed: &Result<(), DriverError>) -> &'static str {
+        match closed {
+            Ok(()) => "Ok",
+            Err(DriverError::Ike(IkeError::MessageIdsExhausted)) => "Err(MessageIdsExhausted)",
+            Err(_) => "Err(another)",
+        }
+    }
+
+    /// Compatibility: `close` returns what it always returned, for each of
+    /// its consumers, and puts the same datagrams on the wire -- as many,
+    /// each the same bytes given its IV, the Message IDs used as before.
+    #[test]
+    fn close_returns_and_sends_what_it_always_did() {
+        for case in CLOSE_CASES {
+            let (closed, wire) = closed_as(case, |liveness| liveness.close());
+            assert_eq!((close_result(&closed), wire), close_as_recorded(case), "{case:?}");
+        }
+    }
+
+    /// [`LivenessSession::close_reported`] says what came of the IKE SA's
+    /// Delete: `Sent` once its first send was accepted by the socket,
+    /// answered or not -- a gateway that stays silent is no failure to send
+    /// --; `NotOwed`, with nothing on the wire, for an IKE SA an
+    /// `INVALID_SYNTAX` answer ended; an error, with nothing on the wire,
+    /// with no Message ID left; `NotSent` when the first send failed. Each
+    /// case puts on the wire exactly what `close` put there
+    /// ([`close_as_recorded`]).
+    #[test]
+    fn close_reported_says_what_came_of_the_ike_sas_delete_and_sends_what_close_sends() {
+        for (case, reported) in [
+            (CloseCase::Acked, Ok(IkeDeleteOutcome::Sent { acknowledged: true })),
+            (CloseCase::Silent, Ok(IkeDeleteOutcome::Sent { acknowledged: false })),
+            (CloseCase::Ended, Ok(IkeDeleteOutcome::NotOwed("ike_sa_ended"))),
+            (CloseCase::Exhausted, Err("Err(MessageIdsExhausted)")),
+            (CloseCase::FirstSendFails, Ok(IkeDeleteOutcome::NotSent(String::new()))),
+        ] {
+            let (came, wire) = closed_as(case, |liveness| liveness.close_reported());
+            let came = match came {
+                // Its text is the platform's.
+                Ok(IkeDeleteOutcome::NotSent(e)) => {
+                    assert!(!e.is_empty(), "{case:?}: the error said");
+                    Ok(IkeDeleteOutcome::NotSent(String::new()))
+                }
+                Ok(outcome) => Ok(outcome),
+                Err(e) => Err(close_result(&Err(e))),
+            };
+            assert_eq!(came, reported, "{case:?}");
+            assert_eq!(wire, close_as_recorded(case).1, "{case:?}: the datagrams close sends");
+        }
+    }
+
+    /// How the gateway ends the wait for the IKE SA's Delete without
+    /// acknowledging it, each done by [`closed_cut_short`] once the Delete
+    /// reached it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum WaitCut {
+        /// The gateway answers the Delete itself `INVALID_SYNTAX`
+        /// (authentic, under the Delete's Message ID), "fatal in both peers"
+        /// (RFC 7296 §2.21.3).
+        InvalidSyntax,
+        /// The gateway tears the tunnel down: its own authenticated Delete of
+        /// the IKE SA, its request 0.
+        GatewayDeletesTheIkeSa,
+    }
+
+    /// A session facing a gateway of its own that ends the wait for the IKE
+    /// SA's Delete as `cut` has it once the first datagram of the close
+    /// reached it, closed by `close`: what `close` returned, what the closing
+    /// put on the wire, and each datagram's exchange, Message ID and Response
+    /// flag.
+    fn closed_cut_short<R>(cut: WaitCut, close: impl FnOnce(&mut LivenessSession) -> R) -> (R, CloseWire, Vec<(ExchangeType, u32, bool)>) {
+        let (init_sa, resp_sa) = liveness_sa_pair();
+        let gateway = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut liveness = session_facing(&gateway, init_sa.clone(), None);
+        let (closed, mut sent) = thread::scope(|scope| {
+            let cutting = scope.spawn(|| {
+                let (first, client) = next_from_client(&gateway);
+                let reply = match cut {
+                    WaitCut::InvalidSyntax => gateway_error_answer(&resp_sa, client_header(&first).1, ExchangeType::Informational, notify_type::INVALID_SYNTAX),
+                    WaitCut::GatewayDeletesTheIkeSa => ike_delete_request(&resp_sa, 0),
+                };
+                gateway.send_to(&reply, client).unwrap();
+                vec![first]
+            });
+            (close(&mut liveness), cutting.join().unwrap())
+        });
+        sent.extend(all_sent_to(&gateway));
+        let headers = sent.iter().map(|datagram| client_header(datagram)).collect();
+        (closed, CloseWire::of(&init_sa, &sent, liveness.next_message_id), headers)
+    }
+
+    /// The gateway's `INVALID_SYNTAX` answer to the IKE SA's Delete itself,
+    /// and the gateway tearing the tunnel down during the wait for the
+    /// Delete's answer, each end that wait with the Delete
+    /// [`IkeDeleteOutcome::Sent`], `acknowledged: false` -- neither is the
+    /// gateway's acknowledgement of it -- and `close` `Ok` as it always was,
+    /// over the same wire: the Delete once, never retransmitted, and to the
+    /// gateway's Delete the session's answer.
+    #[test]
+    fn a_wait_for_the_ike_sas_delete_the_gateway_cuts_short_is_sent_unacknowledged() {
+        let the_delete = (ExchangeType::Informational, 2, false);
+        let wire_of = |cut| match cut {
+            WaitCut::InvalidSyntax => (CloseWire { deletes: vec![Some(2)], same_bytes: true, next_message_id: 3 }, vec![the_delete]),
+            WaitCut::GatewayDeletesTheIkeSa => (
+                CloseWire { deletes: vec![Some(2), None], same_bytes: false, next_message_id: 3 },
+                vec![the_delete, (ExchangeType::Informational, 0, true)],
+            ),
+        };
+        for cut in [WaitCut::InvalidSyntax, WaitCut::GatewayDeletesTheIkeSa] {
+            let (came, wire, headers) = closed_cut_short(cut, |liveness| liveness.close_reported());
+            assert!(matches!(came, Ok(IkeDeleteOutcome::Sent { acknowledged: false })), "{cut:?}: {came:?}");
+            assert_eq!((wire, headers), wire_of(cut), "{cut:?}: the datagrams close_reported sends");
+            let (closed, wire, headers) = closed_cut_short(cut, |liveness| liveness.close());
+            let (as_ever, headers_as_ever) = wire_of(cut);
+            assert_eq!((close_result(&closed), wire, headers), ("Ok", as_ever, headers_as_ever), "{cut:?}: what close returns and sends");
+        }
+    }
+
+    /// A session facing a gateway of its own whose socket refuses every send
+    /// once the first datagram of the close reached the gateway, closed by
+    /// `close`: what `close` returned, and what the closing put on the wire.
+    /// Linux only: the socket's sending side is shut down, which Linux does
+    /// for an unconnected UDP socket too (answering `ENOTCONN` all the same,
+    /// and failing each send after with `EPIPE`); not relied on elsewhere.
+    #[cfg(target_os = "linux")]
+    fn closed_refusing_after_the_first<R>(close: impl FnOnce(&mut LivenessSession) -> R) -> (R, CloseWire) {
+        let (init_sa, _resp_sa) = liveness_sa_pair();
+        let gateway = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut liveness = session_facing(&gateway, init_sa.clone(), None);
+        let session_sock = liveness.sock.try_clone().unwrap();
+        let (closed, mut sent) = thread::scope(|scope| {
+            let refusing = scope.spawn(|| {
+                let (first, _) = next_from_client(&gateway);
+                let _ = socket2::SockRef::from(&session_sock).shutdown(std::net::Shutdown::Write);
+                assert!(session_sock.send_to(&[0], gateway.local_addr().unwrap()).is_err(), "the socket refuses every send from here on");
+                vec![first]
+            });
+            (close(&mut liveness), refusing.join().unwrap())
+        });
+        sent.extend(all_sent_to(&gateway));
+        (closed, CloseWire::of(&init_sa, &sent, liveness.next_message_id))
+    }
+
+    /// A retransmission of the IKE SA's Delete that the socket refuses, its
+    /// first send having been accepted: still
+    /// [`IkeDeleteOutcome::Sent`], unacknowledged -- not a failure to send --
+    /// and `close` `Ok` as it always was. Only that first datagram reaches
+    /// the gateway.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retransmission_of_the_ike_sas_delete_the_socket_refuses_after_the_first_went_is_still_sent() {
+        let first_only = CloseWire { deletes: vec![Some(2)], same_bytes: true, next_message_id: 3 };
+        let (came, wire) = closed_refusing_after_the_first(|liveness| liveness.close_reported());
+        assert!(matches!(came, Ok(IkeDeleteOutcome::Sent { acknowledged: false })), "{came:?}");
+        assert_eq!(wire, first_only);
+        let (closed, wire) = closed_refusing_after_the_first(|liveness| liveness.close());
+        assert_eq!(close_result(&closed), "Ok");
+        assert_eq!(wire, first_only);
+    }
+
+    /// Every [`SkCipher`] this crate implements, each CBC one under every
+    /// [`IntegAlgorithm`]: exhaustive by construction. The list is written
+    /// as two `match`es, one over each enum, each naming every variant with
+    /// no wildcard arm and giving the one after it, so a variant added to
+    /// either enum fails to compile here until it is chained in.
+    fn every_sk_cipher() -> Vec<SkCipher> {
+        use crate::crypto::IntegAlgorithm::*;
+        let next_integ = |integ: IntegAlgorithm| match integ {
+            HmacMd5_96 => Some(HmacSha1_96),
+            HmacSha1_96 => Some(HmacSha2_256_128),
+            HmacSha2_256_128 => Some(HmacSha2_384_192),
+            HmacSha2_384_192 => Some(HmacSha2_512_256),
+            HmacSha2_512_256 => None,
+        };
+        let first = HmacMd5_96;
+        // The CBC cipher `cbc` under the integrity algorithm after `integ`, or `then` past the last one.
+        let cbc_after = |cbc: fn(IntegAlgorithm) -> SkCipher, integ, then| next_integ(integ).map(cbc).or(then);
+        let next_cipher = |cipher: SkCipher| match cipher {
+            SkCipher::Aes128Gcm => Some(SkCipher::Aes192Gcm),
+            SkCipher::Aes192Gcm => Some(SkCipher::Aes256Gcm),
+            SkCipher::Aes256Gcm => Some(SkCipher::ChaCha20Poly1305),
+            SkCipher::ChaCha20Poly1305 => Some(SkCipher::Aes128Cbc(first)),
+            SkCipher::Aes128Cbc(integ) => cbc_after(SkCipher::Aes128Cbc, integ, Some(SkCipher::Aes192Cbc(first))),
+            SkCipher::Aes192Cbc(integ) => cbc_after(SkCipher::Aes192Cbc, integ, Some(SkCipher::Aes256Cbc(first))),
+            SkCipher::Aes256Cbc(integ) => cbc_after(SkCipher::Aes256Cbc, integ, Some(SkCipher::TripleDesCbc(first))),
+            SkCipher::TripleDesCbc(integ) => cbc_after(SkCipher::TripleDesCbc, integ, None),
+        };
+        let mut every = vec![SkCipher::Aes128Gcm];
+        while let Some(next) = next_cipher(*every.last().unwrap()) {
+            assert!(!every.contains(&next), "{next:?} chained twice");
+            every.push(next);
+        }
+        every
+    }
+
+    /// The IKE SA's Delete always goes in one datagram, so that
+    /// [`IkeDeleteOutcome`] speaks of that one: sealed as `delete_ike_sa`
+    /// seals it, under every cipher this crate implements and every
+    /// integrity algorithm ([`every_sk_cipher`]), it fits the smallest IKE
+    /// message any [`DatagramLimit`] leaves (the floor `DatagramLimit::new`
+    /// accepts, to either family, floated or not), and [`prepare`] sends it
+    /// whole -- also to a peer that took fragments.
+    #[test]
+    fn the_ike_sas_delete_always_goes_in_one_datagram() {
+        use crate::ikev2::message::encode_payload_chain;
+        let delete = [(PayloadType::Delete, Delete::ike_sa().to_bytes())];
+        let (mut sa, _) = liveness_sa_pair();
+        let mid = u32::MAX - 1;
+        let iv = [7u8; 8];
+        // The bytes the session's own Delete goes as, under the IKE SA's cipher: the same sealing as for every cipher below.
+        let ours = build_informational(&sa, mid, false, &delete, &iv).unwrap();
+        let header = IkeHeader::parse(&ours).unwrap();
+        let sealed = |cipher: SkCipher, sk_e: &[u8], sk_a: &[u8]| sk::build_encrypted(cipher, header, PayloadType::Delete, &encode_payload_chain(&delete), sk_e, sk_a, &iv).unwrap();
+        assert_eq!(sealed(sa.suite.sk_cipher(), &sa.keys.sk_ei, &sa.keys.sk_ai), ours, "the sealing below is the session's");
+        sa.peer_supports_fragmentation = true;
+        let floor = DatagramLimit::new(132, 152).unwrap();
+        for cipher in every_sk_cipher() {
+            let sk_e = vec![0x33u8; cipher.key_len() + cipher.salt_len()];
+            let sk_a = cipher.integ_algorithm().map(|i| vec![0x55u8; i.key_len()]).unwrap_or_default();
+            let message = sealed(cipher, &sk_e, &sk_a);
+            for dest in ["192.0.2.1:500", "[2001:db8::1]:500"] {
+                for float in [false, true] {
+                    let out = prepare(&sa, message.clone(), dest.parse().unwrap(), float, floor, false, &mut OsEntropy::new().unwrap()).unwrap();
+                    assert_eq!((out.datagrams.len(), out.oversize), (1, None), "{cipher:?} to {dest}, floated: {float}, {} bytes", message.len());
+                }
+            }
+        }
     }
 
     #[test]
